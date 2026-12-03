@@ -1,0 +1,2 @@
+asv_id	ecoli_start	ecoli_end	ecoli_span	mapped_bases	insertions	deletions	v_region	region_coverage
+test_341_806_ins40_at_500	341	806	466	466	40	0	V3-V4	V3:1.000,V4:1.000

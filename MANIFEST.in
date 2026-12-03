@@ -1,0 +1,2 @@
+include partition16s.py
+recursive-include tests *.py *.fasta *.tsv *.text

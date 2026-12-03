@@ -1,0 +1,12 @@
+asv_id	ecoli_start	ecoli_end	ecoli_span	mapped_bases	insertions	deletions	v_region	region_coverage
+V3_lesshalf_433_464	433	464	32	32	0	0	NA	V3:0.492
+V3_half_left_433_465	433	465	33	33	0	0	V3	V3:0.508
+V4_full_576_682	576	682	107	107	0	0	V4	V4:1.000
+V3_full_433_497	433	497	65	65	0	0	V3	V3:1.000
+V3_half_right_465_497	465	497	33	33	0	0	V3	V3:0.508
+V4_half_576_629	576	629	54	54	0	0	V4	V4:0.505
+V4_lesshalf_576_628	576	628	53	53	0	0	NA	V4:0.495
+partial_V3_V4_465_629	465	629	165	165	0	0	V3-V4	V3:0.508,V4:0.505
+around_V3_420_510	420	510	91	91	0	0	V3	V3:1.000
+around_V4_550_700	550	700	151	151	0	0	V4	V4:1.000
+between_V3_V4_498_575	498	575	78	78	0	0	NA	NA
