@@ -5,19 +5,20 @@ import json
 import math
 import os
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from rich.console import Console
-from rich.table import Table
 from rich_argparse import RawDescriptionRichHelpFormatter
 
 from . import __version__
 from .fasta import iter_fasta, open_text
-from .output import RunProgress, atomic_output, log_event, sha256_file, validated_resume
+from .output import RunProgress, atomic_output, sha256_file, validated_resume
 from .projection import FIELDS, Projector
 from .reference import REFERENCE_NAME, load_reference
+from .reporting import format_log_stream
 from .sina import aligned_stream, resolve_sina
 from .workers import projected_batches
 
@@ -47,9 +48,11 @@ HELP_DEFAULT = """Defaults and consequences:
   threads: with --aligned, number of NumPy projection workers (default 1).
     For raw input, min(16,available CPUs) SINA threads and one projection worker.
     A single reader streams FASTA and decompresses gzip in input order.
-  log=<output>.log; stdout output defaults to partition16s.log.
+  log=<output>.log; stdout output defaults to partition16s.log. Default text
+    uses local time and readable units. --log-format json keeps structured events.
   progress-seconds=30: stage changes and timed updates go to stderr and the log.
     Hashing reports bytes. Projection reports completed records and records/s.
+    For prealigned data, --total-records N supplies a known total for display.
   no overwrite: --force explicitly replaces only a successfully completed
     output. Failure retains existing output. --resume skips only when input,
     database/index, reference, tool, parameters and output hash/schema match.
@@ -79,6 +82,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
     parser.add_argument(
         "--reference-info", action="store_true", help="Print reference metadata as JSON and exit."
+    )
+    parser.add_argument(
+        "--format-log",
+        action="store_true",
+        help="Read an existing or live partition16s log from stdin and print readable progress.",
     )
     required = parser.add_argument_group("Required arguments")
     required.add_argument("-i", "--input", help="FASTA/FASTA.GZ; aligned stdin: -")
@@ -110,11 +118,23 @@ def build_parser() -> argparse.ArgumentParser:
     optional.add_argument("--sina", default="sina", help="SINA executable (default: %(default)s).")
     optional.add_argument("--log", help="Append log (default: <output>.log or partition16s.log).")
     optional.add_argument(
+        "--log-format",
+        choices=["text", "json"],
+        default="text",
+        help="File log format (default: %(default)s). Both formats support --resume.",
+    )
+    optional.add_argument(
         "--progress-seconds",
         type=int,
         default=30,
         metavar="N",
         help="Seconds between progress updates to stderr and the log (default: %(default)s).",
+    )
+    optional.add_argument(
+        "--total-records",
+        type=int,
+        metavar="N",
+        help="Known ASV total for percent and ETA with --aligned or --format-log (default: unknown). Display only.",
     )
     optional.add_argument(
         "--resume", action="store_true", help="Skip only a fully verified matching output (default: false)."
@@ -215,27 +235,14 @@ def run(args, parser, console: Console) -> int:
     inputs, log, output = validate_paths(args, parser)
     workers = args.threads if args.aligned else 1
     sina_threads = 0 if args.aligned else args.threads
-    table = Table(title="partition16s", show_header=False, width=max(36, min(80, console.width // 2)))
-    table.add_column(no_wrap=True)
-    table.add_column()
-    for key, value in [
-        ("Version", __version__),
-        ("Input", args.input),
-        ("Mode", args.coverage_mode),
-        ("Aligned", str(args.aligned)),
-        ("Projection workers", str(workers)),
-        ("SINA threads", str(sina_threads)),
-    ]:
-        table.add_row(key, value)
-    console.print(table)
-    console.print(f"log={log}", markup=False, soft_wrap=True)
-    log_event(
-        log,
+    progress = RunProgress(log, console, args.progress_seconds, args.log_format)
+    progress.event(
         "TASK_START",
         start=started_at,
         version=__version__,
         input=args.input,
         output=args.output,
+        log=str(log.relative_to(Path.cwd()) if log.is_relative_to(Path.cwd()) else log),
         aligned=args.aligned,
         coverage_mode=args.coverage_mode,
         threshold=args.min_region_coverage,
@@ -245,15 +252,14 @@ def run(args, parser, console: Console) -> int:
     )
     records = unmapped = 0
     try:
-        with RunProgress(log, console, args.progress_seconds) as progress:
+        with progress:
             reference = load_reference()
             if output and output.exists() and not (args.resume or args.force):
                 raise FileExistsError(f"Output exists: {output}; use --resume or --force")
             identity = run_identity(args, reference, inputs, progress)
             if args.resume and output and validated_resume(output, log, identity, progress):
                 progress.finish_stage()
-                log_event(log, "TASK_SKIP", end=timestamp(), output=str(output))
-                console.print("[green]Verified completed output; skipped.[/green]")
+                progress.event("TASK_SKIP", end=timestamp(), output=str(output))
                 return 0
             if output and output.exists() and not args.force:
                 raise FileExistsError(f"Output failed resume verification: {output}; use --force to restart")
@@ -269,7 +275,7 @@ def run(args, parser, console: Console) -> int:
             projector = Projector(reference)
             with atomic_output(args.output, args.force) as writer:
                 writer.write("\t".join(FIELDS) + "\n")
-                progress.begin("project", "records", total=expected)
+                progress.begin("project", "records", total=args.total_records if args.aligned else expected)
                 with stream as handle:
                     for text, count, missing in projected_batches(
                         iter_fasta(handle, defer_alphabet_check=True),
@@ -291,8 +297,7 @@ def run(args, parser, console: Console) -> int:
                     raise ValueError("An input/database changed during processing; result not published")
             output_hash = sha256_file(output, progress, "hash_output") if output else None
         elapsed = time.perf_counter() - started
-        log_event(
-            log,
+        progress.event(
             "TASK_DONE",
             identity=identity,
             records=records,
@@ -305,13 +310,15 @@ def run(args, parser, console: Console) -> int:
             projection_workers=workers,
             sina_threads=sina_threads,
         )
-        console.print(
-            f"[green]Completed[/green] records={records} unmapped={unmapped} elapsed_s={elapsed:.3f} records_per_s={records / elapsed:.3f}"
-        )
         return 0
     except BaseException as exc:
-        log_event(
-            log, "TASK_FAIL", error=str(exc), error_type=type(exc).__name__, records=records, end=timestamp()
+        progress.event(
+            "TASK_FAIL",
+            display=False,
+            error=str(exc),
+            error_type=type(exc).__name__,
+            records=records,
+            end=timestamp(),
         )
         raise
 
@@ -321,6 +328,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     console = Console(stderr=True, highlight=False)
     try:
+        if args.total_records is not None:
+            if args.total_records < 1:
+                parser.error("--total-records must be >= 1")
+            if not (args.aligned or args.format_log):
+                parser.error("--total-records applies to --aligned or --format-log")
+        if args.format_log:
+            if args.input or args.output:
+                parser.error("--format-log reads a log from stdin and writes to stdout")
+            format_log_stream(sys.stdin, Console(highlight=False), args.total_records)
+            return 0
         if args.reference_info:
             r = load_reference()
             print(

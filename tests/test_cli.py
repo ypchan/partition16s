@@ -6,14 +6,17 @@ import os
 import subprocess
 import sys
 import time
+from io import StringIO
 from pathlib import Path
 from threading import Barrier, Event
 
 import pytest
+from rich.console import Console
 
 from partition16s import __version__
 from partition16s.fasta import iter_fasta
 from partition16s.projection import FIELDS, Projector
+from partition16s.reporting import ProgressDisplay, format_event
 from partition16s.workers import BATCH_SIZE, projected_batches
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -37,6 +40,110 @@ def events(log):
     ]
 
 
+def test_viewer_formats_running_036_log_in_local_time(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    name = "/long/path/community.aligned.fasta.gz"
+    start = dict(
+        event="TASK_PROGRESS",
+        time="2026-12-08T02:55:41+00:00",
+        stage="hash_input",
+        path=name,
+        bytes=0,
+        bytes_per_s=0,
+        total_bytes=21262693780,
+        elapsed_s=0,
+    )
+    end = dict(
+        start,
+        time="2026-12-08T02:56:05+00:00",
+        bytes=21262693780,
+        bytes_per_s=894265315.89,
+        elapsed_s=23.78,
+        eta_s=0,
+    )
+    project = dict(
+        event="TASK_PROGRESS", time=end["time"], stage="project", records=0, records_per_s=0, elapsed_s=0
+    )
+    legacy = "\n".join("PARTITION16S " + json.dumps(e) for e in (start, end, project))
+    result = cli("--format-log", stdin=legacy + "\nSINA diagnostic\n")
+    assert result.returncode == 0 and not result.stderr
+    assert result.stdout.splitlines() == [
+        "10:55:41  Hash input        community.aligned.fasta.gz (19.80 GiB)",
+        "10:56:05  Hash input        19.80 GiB in 23.8s  |  852.8 MiB/s",
+        "10:56:05  Assign regions    Reading aligned FASTA",
+        "SINA diagnostic",
+    ]
+
+
+def test_text_log_viewer_summary_and_resume(tmp_path):
+    output = tmp_path / "small.tsv"
+    args = ("--aligned", "-i", FIXTURES / "vregion_test.silva_align.fasta", "-o", output)
+    result = cli(*args)
+    assert result.returncode == 0 and not result.stdout
+    raw = output.with_suffix(".tsv.log").read_text()
+    assert "\x1b" not in raw and "bytes_per_s=" not in result.stderr
+    assert "8 ASVs written" in raw and "SINA threads" not in result.stderr
+    assert [e["event"] for e in events(output.with_suffix(".tsv.log"))] == ["TASK_DONE"]
+    viewed = cli("--format-log", stdin=raw)
+    assert viewed.stdout == result.stderr
+    assert viewed.stdout.count("Completed") == 1 and not viewed.stderr
+    assert "skipped" in cli(*args, "--resume", "--log-format", "json").stderr
+
+
+def test_progress_total_is_a_display_hint(tmp_path):
+    event = dict(
+        event="TASK_PROGRESS",
+        time="2026-12-08T02:56:35+00:00",
+        stage="project",
+        records=300,
+        records_per_s=10,
+        elapsed_s=30,
+    )
+    line = "PARTITION16S " + json.dumps(event)
+    unknown = cli("--format-log", stdin=line)
+    assert "300 ASVs written" in unknown.stdout and "ETA" not in unknown.stdout and "%" not in unknown.stdout
+    known = cli("--format-log", "--total-records", 1200, stdin=line)
+    assert "300/1,200 ASVs written (25.0%)" in known.stdout and "ETA 1m 30s" in known.stdout
+    exceeded = cli("--format-log", "--total-records", 100, stdin=line)
+    assert "exceeds expected total" in exceeded.stdout and "ETA" not in exceeded.stdout
+    assert cli("--format-log", "--total-records", 0, stdin=line).returncode != 0
+    args = ("--aligned", "-i", FIXTURES / "vregion_test.silva_align.fasta", "-o", tmp_path / "out.tsv")
+    result = cli(*args, "--total-records", 2)
+    assert result.returncode == 0 and "8 ASVs written" in result.stderr
+    assert "skipped" in cli(*args, "--total-records", 8, "--resume").stderr
+
+
+def test_live_display_only_on_terminal(monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    class Terminal(StringIO):
+        def isatty(self):
+            return True
+
+    for stream in (StringIO(), Terminal()):
+        console = Console(file=stream, force_terminal=True, width=160, highlight=False, no_color=False)
+        display = ProgressDisplay(console)
+        record = dict(
+            event="TASK_PROGRESS",
+            time="2026-12-08T02:55:51+00:00",
+            stage="hash_input",
+            phase="update",
+            bytes=2**30,
+            total_bytes=2**31,
+            bytes_per_s=2**30 / 10,
+            elapsed_s=10,
+            eta_s=10,
+        )
+        display.show(record, format_event(record))
+        assert (display.live is not None) == stream.isatty()
+        end = dict(record, phase="end", bytes=2**31, elapsed_s=20)
+        display.show(end, format_event(end))
+        assert display.live is None
+        assert "50.0%" in stream.getvalue() and "2.00 GiB in 20.0s" in stream.getvalue()
+        if not stream.isatty():
+            assert "\x1b" not in stream.getvalue() and "\r" not in stream.getvalue()
+
+
 @pytest.mark.parametrize("mode", ["envelope", "observed"])
 def test_aligned_parallel_gzip_and_resume(tmp_path, mode):
     with (FIXTURES / "vregion_boundary_test.silva_align.fasta").open() as handle:
@@ -51,7 +158,7 @@ def test_aligned_parallel_gzip_and_resume(tmp_path, mode):
             handle.write(f">{name} description\r\n{seq[:80].lower()}\r\n{seq[80:]}\r\n")
             expected.append("\t".join(projector.row(name, seq, 0.7, mode)))
     args = ("--aligned", "-i", source, "-o", output, "--coverage-mode", mode, "--min-region-coverage", "0.7")
-    result = cli(*args, "--threads", "30")
+    result = cli(*args, "--threads", "30", "--log-format", "json")
     assert result.returncode == 0, result.stderr
     assert output.read_bytes() == ("\n".join(expected) + "\n").encode()
     log = events(output.with_suffix(".tsv.log"))
@@ -111,7 +218,7 @@ def test_live_progress_with_input_pipe_still_open(tmp_path):
         proc.stdin.flush()
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if log.exists() and any(r.get("records") == BATCH_SIZE for r in events(log)):
+            if log.exists() and f"{BATCH_SIZE} ASVs written" in log.read_text():
                 break
             time.sleep(0.05)
         else:
@@ -119,7 +226,8 @@ def test_live_progress_with_input_pipe_still_open(tmp_path):
         assert proc.poll() is None and not output.exists()
         stdout, stderr = proc.communicate("A" * 50000 + "\n", timeout=10)
         assert proc.returncode == 0 and not stdout, stderr
-        assert f"stage=project records={BATCH_SIZE} " in stderr
+        assert f"{BATCH_SIZE} ASVs written" in stderr
+        assert "Assign regions" in stderr and "stage=project" not in stderr
         assert events(log)[-1]["event"] == "TASK_DONE"
     finally:
         if proc.poll() is None:
@@ -134,7 +242,8 @@ def test_parallel_invalid_symbol_preserves_output(tmp_path, symbol):
     source.write_text((">ok\n" + "A" * 50000 + "\n") * BATCH_SIZE + ">bad\nA" + symbol + "." * 49998 + "\n")
     result = cli("--aligned", "-t", 3, "-i", source, "-o", output, "--force")
     assert result.returncode == 1 and "bad" in result.stderr
-    assert events(output.with_suffix(".tsv.log"))[-1]["event"] == "TASK_FAIL"
+    log = output.with_suffix(".tsv.log").read_text()
+    assert "Failed" in log and "bad" in log and "Completed" not in log
     assert output.read_text() == "existing result\n" and not list(tmp_path.glob(".*.tmp"))
 
 
@@ -222,7 +331,20 @@ def test_external_lifecycle(tmp_path, exit_code, emits, expected):
     database = tmp_path / "mock.arb"
     database.write_text("test placeholder, not a biological reference")
     output = tmp_path / "result.tsv"
-    result = cli("-i", FIXTURES / "ecoli_341_806.fasta", "-r", database, "-o", output, "--sina", exe, "-t", 3)
+    result = cli(
+        "-i",
+        FIXTURES / "ecoli_341_806.fasta",
+        "-r",
+        database,
+        "-o",
+        output,
+        "--sina",
+        exe,
+        "-t",
+        3,
+        "--log-format",
+        "json",
+    )
     assert result.returncode == expected, result.stderr
     assert output.exists() == (expected == 0)
     start = events(output.with_suffix(".tsv.log"))[0]

@@ -17,19 +17,16 @@ from rich.console import Console
 
 from .fasta import open_text
 from .projection import FIELDS
-
-
-def log_event(log: Path, event: str, **values) -> None:
-    with log.open("a", encoding="utf-8") as handle:
-        handle.write("PARTITION16S " + json.dumps({"event": event, **values}, sort_keys=True) + "\n")
+from .reporting import EVENT_PREFIX, ProgressDisplay, format_event
 
 
 class RunProgress:
     """Report stage changes and wall-clock heartbeats even during a blocked read."""
 
-    def __init__(self, log: Path, console: Console, interval: int):
+    def __init__(self, log: Path, console: Console, interval: int, log_format: str = "text"):
         self.log = log
-        self.console = console
+        self.log_format = log_format
+        self.display = ProgressDisplay(console)
         self.interval = interval
         self._stop = Event()
         self._lock = Lock()
@@ -44,7 +41,23 @@ class RunProgress:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join()
-        self.finish_stage()
+        with self._lock:
+            self._finish_locked(success=exc[0] is None)
+
+    def event(self, event: str, *, display: bool = True, **values) -> None:
+        record = {"event": event, **values}
+        message = format_event(record)
+        lines = []
+        if self.log_format == "json" or event == "TASK_DONE":
+            if self.log_format == "text":
+                record["text_summary"] = True
+            lines.append(EVENT_PREFIX + json.dumps(record, sort_keys=True))
+        if self.log_format == "text":
+            lines.append(message)
+        with self.log.open("a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        if display:
+            self.display.show(record, message)
 
     def begin(self, stage: str, unit: str, *, path: Path | None = None, total: int | None = None):
         with self._lock:
@@ -55,7 +68,7 @@ class RunProgress:
             self._total = total
             self._count = 0
             self._start = time.monotonic()
-            self._report()
+            self._report("start")
 
     def update(self, count: int):
         with self._lock:
@@ -65,22 +78,26 @@ class RunProgress:
         with self._lock:
             self._finish_locked()
 
-    def _finish_locked(self):
-        if self._stage and self._count != self._reported:
-            self._report()
-        self._stage = ""
+    def _finish_locked(self, *, success: bool = True):
+        try:
+            if self._stage and self._count and (success or self._count != self._reported):
+                self._report("end" if success else "update")
+        finally:
+            self._stage = ""
+            self.display.clear()
 
     def _heartbeat(self):
         while not self._stop.wait(self.interval):
             with self._lock:
                 if self._stage:
-                    self._report()
+                    self._report("update")
 
-    def _report(self):
+    def _report(self, phase: str):
         elapsed = time.monotonic() - self._start
         rate = self._count / elapsed if elapsed else 0.0
         values = {
             "stage": self._stage,
+            "phase": phase,
             self._unit: self._count,
             self._unit + "_per_s": round(rate, 2),
             "elapsed_s": round(elapsed, 2),
@@ -92,9 +109,7 @@ class RunProgress:
         if self._path is not None:
             values["path"] = str(self._path)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        log_event(self.log, "TASK_PROGRESS", time=now, **values)
-        message = " ".join(f"{k}={v}" for k, v in values.items())
-        self.console.print(f"{now} {message}", markup=False, soft_wrap=True)
+        self.event("TASK_PROGRESS", time=now, **values)
         self._reported = self._count
 
 
@@ -145,10 +160,10 @@ def validated_resume(output: Path, log: Path, identity: dict, progress: RunProgr
         for number, line in enumerate(handle, 1):
             if progress is not None and number % 1024 == 0:
                 progress.update(number)
-            if not line.startswith("PARTITION16S "):
+            if not line.startswith(EVENT_PREFIX):
                 continue
             try:
-                record = json.loads(line[len("PARTITION16S ") :])
+                record = json.loads(line[len(EVENT_PREFIX) :])
             except json.JSONDecodeError:
                 continue
             if record.get("event") == "TASK_DONE":

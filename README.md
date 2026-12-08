@@ -1,6 +1,6 @@
 # partition16s
 
-Assign 16S rRNA fragments to V1–V9 cores using *E. coli* J01859.1 coordinates, or extract the V4 core from each ASV (amplicon sequence variant). Version **0.3.6** includes both commands.
+Assign 16S rRNA fragments to V1–V9 cores using *E. coli* J01859.1 coordinates, or extract the V4 core from each ASV (amplicon sequence variant). Version **0.3.7** includes both commands.
 
 | Command | Purpose | What `-o` names |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ python -m pip install --upgrade "git+https://github.com/ypchan/partition16s.git@
 partition16s.py --version
 ```
 
-For a reproducible installation, replace `main` with the full Git commit SHA.
+For a reproducible installation, replace `main` with the full Git commit SHA. If the cluster cannot complete a Git clone, pip also accepts the source archive at `https://codeload.github.com/ypchan/partition16s/zip/<commit-sha>`.
 
 | Dependency | Version or source | Used for |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ extractv4 --version
 python -m pip check
 ```
 
-Both version commands for this checkout should report `0.3.6`. If you already use a Python ≥3.10 Conda environment, run the pip installation inside that environment.
+Both version commands for this checkout should report `0.3.7`. If you already use a Python ≥3.10 Conda environment, run the pip installation inside that environment.
 
 ### Install a distribution or work offline
 
@@ -53,10 +53,10 @@ If you have a local wheel or source distribution, install it in the active envir
 
 ```bash
 # Prebuilt wheel
-python -m pip install ./dist/partition16s-0.3.6-py3-none-any.whl
+python -m pip install ./dist/partition16s-0.3.7-py3-none-any.whl
 
 # Alternatively, build from the source distribution
-python -m pip install ./dist/partition16s-0.3.6.tar.gz
+python -m pip install ./dist/partition16s-0.3.7.tar.gz
 ```
 
 The wheel contains the executable modules and reference tables. The checkout and source tarball also contain the example FASTA files under `tests/fixtures/`. Run the examples from the checkout or extracted source directory. If your distribution files include a checksum manifest, verify them with `(cd dist && sha256sum -c SHA256SUMS)`.
@@ -65,10 +65,10 @@ For a machine without network access, prepare the wheel and its runtime dependen
 
 ```bash
 # Connected machine, from the checkout
-python -m pip download --only-binary=:all: --dest wheelhouse ./dist/partition16s-0.3.6-py3-none-any.whl
+python -m pip download --only-binary=:all: --dest wheelhouse ./dist/partition16s-0.3.7-py3-none-any.whl
 
 # Offline machine, inside the target Python environment
-python -m pip install --no-index --find-links wheelhouse partition16s==0.3.6
+python -m pip install --no-index --find-links wheelhouse partition16s==0.3.7
 ```
 
 ## Quick start
@@ -162,7 +162,10 @@ Use flags for scripts. The installed names `partition16s`, `partition16s.py` and
 | `--coverage-mode` | Caller | `envelope` (default) or `observed`, defined below |
 | `--min-region-coverage` | Caller | Fraction in `(0, 1]`, default 0.50. Applies to each region label. |
 | `--log` | Caller | Append-only log. Default `<output>.log`, or `partition16s.log` when writing TSV to stdout. |
+| `--log-format {text,json}` | Caller | Default `text` writes readable progress. Choose `json` for the prefixed structured events used in 0.3.6. Both support verified resume. |
+| `--format-log` | Caller | Render a log from stdin to stdout. Accepts 0.3.6 structured logs and current text or structured logs. |
 | `--progress-seconds N` | Caller | Positive integer in seconds (default 30). Stage changes appear immediately. Timed updates go to both stderr and the log, including while waiting for input. |
+| `--total-records N` | Caller | Optional known ASV count for percentages and ETA in prealigned projection or when viewing structured logs. A display hint that does not affect output, validation or resume. |
 | `--resume` | Caller | Reuse a fully verified previous output. Requires file input and file output. |
 | `--force` | Caller | Replace an existing file after successfully completing the new result. |
 | `--min-length BP` | Extractor | Positive integer, default 50. Applies to both output FASTA files after gap removal. A fragment exactly at the cutoff passes. |
@@ -213,7 +216,23 @@ partition16s.py --aligned --threads 30 -i community.aligned.fasta.gz \
 tail -F community.regions.tsv.log
 ```
 
-`TASK_START` records the worker settings before file hashing. `TASK_PROGRESS` names the current stage. `hash_input`, `recheck_input` and `hash_output` report bytes of the on-disk file. During `project`, `records` counts ASVs written to the output stream and `records_per_s` is the mean rate since the stage began. The total number of prealigned records is initially unknown. A waiting input stream can therefore produce repeated counts. `TASK_DONE` records the final count and output checksum. A different worker count or reporting interval can reuse a verified prealigned output from the same version with `--resume`.
+The startup header shows the local date and time zone, input, output and active workers. Hashing reports the on-disk size and read speed. During projection the counter tracks ASVs written and the mean rate since the stage began. An intermediate update shows a percentage and ETA when the total is known. Prealigned FASTA uses an open-ended count by default. If you already know the ASV count, pass `--total-records N` to the caller or to the structured-log viewer. Terminal progress updates in place. Redirected stderr and the log use separate plain-text lines. A waiting stream continues to report elapsed time.
+
+For example, the first three progress lines for a 19.80 GiB gzip file might read
+
+```text
+10:55:41  Hash input        community.aligned.fasta.gz (19.80 GiB)
+10:56:05  Hash input        19.80 GiB in 23.8s  |  852.8 MiB/s
+10:56:05  Assign regions    Reading aligned FASTA
+```
+
+To read a **0.3.6 run that is already in progress**, use the 0.3.7 viewer in a second terminal. It only reads the log. Ctrl-C stops the viewer.
+
+```bash
+tail -n 12 -F community.regions.tsv.log | partition16s.py --format-log
+```
+
+The text log keeps one structured completion record for `--resume` alongside the final readable summary. The viewer omits that duplicate. For automated consumers, `--log-format json` writes the `PARTITION16S ` prefix and a JSON event on each caller log line. A different worker count, reporting interval or log format can reuse a verified prealigned output from the same software version.
 
 ## V4 extraction output
 
@@ -267,7 +286,7 @@ Identical V4 fragments from different ASVs retain their individual IDs. For abun
 | Duplicate ASV ID | Check the first header token. Keep unique IDs consistent between the FASTA and abundance table. |
 | Existing output | For `extractv4`, supply a new directory. For `partition16s`, use `--resume` to verify an existing file or `--force` to replace it after success. |
 | Few V4 records | Inspect `status`, `fragment_bp`, `fasta_action`, `observed_fraction` and `ambiguous_bp`. The summary counts sub-threshold fragments under `too_short`. |
-| An existing 0.3.5 run shows `Threads 1` and a quiet log | In that version prealigned projection is serial and the log has no periodic updates. In the output directory, check whether the size of `.<output-name>.*.tmp` grows. Installation of 0.3.6 takes effect on the next invocation. |
+| An existing 0.3.5 run shows `Threads 1` and a quiet log | In that version prealigned projection is serial and the log has no periodic updates. In the output directory, check whether the size of `.<output-name>.*.tmp` grows. An upgraded caller takes effect on the next invocation. |
 
 ## Performance on prealigned FASTA
 
@@ -308,3 +327,5 @@ python -m build
 ```
 
 The `dev` extra includes pytest ≥8, build ≥1, twine ≥5 and Ruff ≥0.6. Tests cover historical result rows, coordinate projection, V4 selection, length-filter boundaries and mock SINA process handling. The 0.3.6 regressions exercise overlapping projection workers, both coverage modes against the single-record implementation, ordered output on gzip input, invalid symbols, verified resume and live log updates while stdin remains open. End-to-end raw alignment with a real SINA installation and external ARB remains unverified in this environment.
+
+The 0.3.7 checks cover local timestamps and readable units in a 0.3.6 log, terminal updates, plain text in pipes, and verified resume with both log formats. They also check the display with an unknown, correct, or underestimated ASV total. A 12-worker run on the 16,384-record gzip fixture produced a region TSV byte-for-byte identical to the 0.3.6 result.
