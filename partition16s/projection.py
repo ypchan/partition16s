@@ -2,10 +2,11 @@
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from operator import itemgetter
 
-from .fasta import VALIDATION_TABLE
-from .reference import Reference, load_reference
+import numpy as np
+
+from .fasta import IUPAC_BASES, VALIDATION_TABLE
+from .reference import Reference, Region, load_reference
 
 GAPS = "-.~"
 FIELDS = (
@@ -39,43 +40,69 @@ class Projection:
 
 
 class Projector:
-    """Precompile sparse column extraction once per run (1541 of 50000 sites).
-
-    itemgetter performs column selection in C. Counting all alignment gaps uses
-    compiled string operations; query-length work is not replaced by a Python
-    loop over all alignment columns.
-    """
+    """Gather homologous columns with a reusable NumPy index."""
 
     def __init__(self, reference: Reference | None = None):
         self.reference = reference or load_reference()
-        self._select = itemgetter(*(c - 1 for c in self.reference.columns))
+        self._columns = np.asarray(self.reference.columns, dtype=np.intp) - 1
+        self._starts = np.asarray([r.start for r in self.reference.regions])
+        self._ends = np.asarray([r.end for r in self.reference.regions])
 
-    def project(self, sequence: str, *, validated: bool = False) -> Projection:
+    def _alignment_bytes(self, sequence: str, validated: bool) -> np.ndarray:
         if len(sequence) != self.reference.alignment_length:
             raise ValueError(f"Alignment length {len(sequence)} != {self.reference.alignment_length}")
-        # The CLI parser already validates and uppercases each record.
-        # Public callers retain validation unless they explicitly opt out.
-        if not validated:
-            if sequence.translate(VALIDATION_TABLE):
-                raise ValueError("Invalid aligned nucleotide symbols")
-            sequence = sequence.upper()
-        aligned = len(sequence) - sum(sequence.count(g) for g in GAPS)
-        positions = tuple(p for p, b in enumerate(self._select(sequence), 1) if b not in GAPS)
+        if not validated and sequence.translate(VALIDATION_TABLE):
+            raise ValueError("Invalid aligned nucleotide symbols")
+        return np.frombuffer(sequence.encode("ascii"), dtype=np.uint8)
+
+    @staticmethod
+    def _occupied(bases: np.ndarray) -> np.ndarray:
+        return (bases != ord("-")) & (bases != ord(".")) & (bases != ord("~"))
+
+    def project(self, sequence: str, *, validated: bool = False) -> Projection:
+        occupied = self._occupied(self._alignment_bytes(sequence, validated))
+        aligned = int(np.count_nonzero(occupied))
+        positions = tuple((np.flatnonzero(occupied[self._columns]) + 1).tolist())
         return Projection(aligned, positions, aligned - len(positions))
 
-    def assign(self, result: Projection, threshold: float = 0.5, mode: str = "envelope") -> tuple[str, str]:
+    def region_mapping(
+        self, sequence: str, region: Region, *, validated: bool = False
+    ) -> tuple[int | None, int | None, int]:
+        """Whole-ASV endpoints and occupied core sites, using only reference columns."""
+        bases = self._alignment_bytes(sequence, validated)
+        mapped = self._occupied(bases[self._columns])
+        positions = np.flatnonzero(mapped)
+        if not positions.size:
+            return None, None, 0
+        occupied = int(np.count_nonzero(mapped[region.start - 1 : region.end]))
+        return int(positions[0]) + 1, int(positions[-1]) + 1, occupied
+
+    @staticmethod
+    def _validate_assignment(threshold: float, mode: str):
         if not 0 < threshold <= 1:
             raise ValueError("Coverage threshold must be > 0 and <= 1")
         if mode not in ("envelope", "observed"):
             raise ValueError("Coverage mode must be envelope or observed")
+
+    def assign(self, result: Projection, threshold: float = 0.5, mode: str = "envelope") -> tuple[str, str]:
+        self._validate_assignment(threshold, mode)
         if not result.positions:
             return "NA", "NA"
+        if mode == "observed":
+            overlaps = [
+                bisect_right(result.positions, r.end) - bisect_left(result.positions, r.start)
+                for r in self.reference.regions
+            ]
+        else:
+            overlaps = [
+                max(0, min(result.end, r.end) - max(result.start, r.start) + 1)
+                for r in self.reference.regions
+            ]
+        return self._labels(overlaps, threshold)
+
+    def _labels(self, overlaps: list[int], threshold: float) -> tuple[str, str]:
         passed, details = [], []
-        for i, r in enumerate(self.reference.regions):
-            if mode == "observed":
-                overlap = bisect_right(result.positions, r.end) - bisect_left(result.positions, r.start)
-            else:
-                overlap = max(0, min(result.end, r.end) - max(result.start, r.start) + 1)
+        for i, (r, overlap) in enumerate(zip(self.reference.regions, overlaps)):
             coverage = overlap / (r.end - r.start + 1)
             if overlap:
                 details.append(f"{r.name}:{coverage:.3f}")
@@ -106,19 +133,73 @@ class Projector:
     ) -> list[str]:
         result = self.project(sequence, validated=validated)
         label, coverage = self.assign(result, threshold, mode)
-        mapped = len(result.positions)
-        span = result.end - result.start + 1 if mapped else None
+        return self._fields(
+            seq_id, result.aligned_bases, result.start, result.end, len(result.positions), label, coverage
+        )
+
+    @staticmethod
+    def _fields(
+        seq_id: str, aligned: int, start: int | None, end: int | None, mapped: int, label: str, coverage: str
+    ) -> list[str]:
+        span = end - start + 1 if mapped else None
         values = (
             seq_id,
-            result.aligned_bases,
-            result.start,
-            result.end,
+            aligned,
+            start,
+            end,
             span,
             mapped,
-            f"{mapped / result.aligned_bases if result.aligned_bases else 0:.6f}",
-            result.insertions,
+            f"{mapped / aligned if aligned else 0:.6f}",
+            aligned - mapped,
             span - mapped if mapped else None,
             label,
             coverage,
         )
         return ["NA" if v is None else str(v) for v in values]
+
+    def batch_rows(self, records: list[tuple[str, str]], threshold: float, mode: str) -> tuple[str, int, int]:
+        """Validate and project a batch. Input may contain lowercase bases."""
+        self._validate_assignment(threshold, mode)
+        if not records:
+            return "", 0, 0
+        width = self.reference.alignment_length
+        aligned_counts = []
+        sequences = []
+        for seq_id, sequence in records:
+            if len(sequence) != width:
+                raise ValueError(f"Alignment length {len(sequence)} != {width} for {seq_id}")
+            try:
+                raw = sequence.encode("ascii")
+            except UnicodeEncodeError:
+                raise ValueError(f"Invalid nucleotide or whitespace in {seq_id}") from None
+            # Include inserted bases outside the reference in the count and alphabet check.
+            ungapped = raw.translate(None, b"-.~")
+            if ungapped.translate(None, IUPAC_BASES):
+                raise ValueError(f"Invalid nucleotide or whitespace in {seq_id}")
+            sequences.append(raw)
+            aligned_counts.append(len(ungapped))
+        # Each worker owns its batch arrays. Only the immutable column index is shared.
+        bases = np.frombuffer(b"".join(sequences), dtype=np.uint8).reshape(len(records), width)
+        mapped = np.ascontiguousarray(self._occupied(bases[:, self._columns]))
+        counts = np.count_nonzero(mapped, axis=1)
+        starts = mapped.argmax(axis=1) + 1
+        ends = len(self._columns) - mapped[:, ::-1].argmax(axis=1)
+        if mode == "observed":
+            overlaps = np.column_stack(
+                [np.count_nonzero(mapped[:, r.start - 1 : r.end], axis=1) for r in self.reference.regions]
+            )
+        else:
+            left = np.maximum(starts[:, None], self._starts)
+            right = np.minimum(ends[:, None], self._ends)
+            overlaps = np.maximum(0, right - left + 1)
+        lines = []
+        for (seq_id, _), aligned, count, start, end, core in zip(
+            records, aligned_counts, counts.tolist(), starts.tolist(), ends.tolist(), overlaps.tolist()
+        ):
+            if count:
+                label, coverage = self._labels(core, threshold)
+            else:
+                start = end = None
+                label = coverage = "NA"
+            lines.append("\t".join(self._fields(seq_id, aligned, start, end, count, label, coverage)) + "\n")
+        return "".join(lines), len(records), int(np.count_nonzero(counts == 0))

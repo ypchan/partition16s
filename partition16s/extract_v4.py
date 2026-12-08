@@ -69,14 +69,13 @@ def extract(handle, directory, projector, region, pending, min_length):
                 if name not in pending:
                     raise ValueError(f"Unexpected SINA output ID: {name}")
                 pending.remove(name)
-            mapping = projector.project(sequence, validated=True)
+            asv_start, asv_end, occupied = projector.region_mapping(sequence, region, validated=True)
             fragment = sequence[start:stop].translate(DNA)
-            occupied = sum(sequence[col - 1] not in GAPS for col in columns)
-            if not mapping.positions:
+            if asv_start is None:
                 status = "unmapped"
             elif not occupied:
                 status = "no_v4_anchor" if fragment else "no_v4"
-            elif mapping.start <= region.start and mapping.end >= region.end:
+            elif asv_start <= region.start and asv_end >= region.end:
                 status = "spanning"
             else:
                 status = "partial"
@@ -89,13 +88,13 @@ def extract(handle, directory, projector, region, pending, min_length):
                     output.write(f">{name}\n{fragment}\n")
                     fasta_action = "written"
             counts["too_short" if fasta_action == "too_short" else status] += 1
-            ambiguous = sum(base not in "ACGT" for base in fragment)
+            ambiguous = len(fragment) - sum(fragment.count(base) for base in "ACGT")
             table.writerow(
                 (
                     name,
                     status,
-                    mapping.start or "NA",
-                    mapping.end or "NA",
+                    asv_start or "NA",
+                    asv_end or "NA",
                     occupied,
                     f"{occupied / len(columns):.6f}",
                     len(fragment),

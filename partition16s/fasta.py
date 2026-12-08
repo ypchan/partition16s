@@ -7,7 +7,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TextIO
 
-VALIDATION_TABLE = str.maketrans("", "", "ACGTURYSWKMBDHVNacgturyswkmbdhvn.~-")
+IUPAC_BASES = b"ACGTURYSWKMBDHVNacgturyswkmbdhvn"
+VALIDATION_TABLE = str.maketrans("", "", IUPAC_BASES.decode("ascii") + ".~-")
 
 
 @contextmanager
@@ -21,11 +22,14 @@ def open_text(path: str | Path):
             yield handle
 
 
-def iter_fasta(handle: TextIO, max_length: int = 50_000) -> Iterator[tuple[str, str]]:
+def iter_fasta(
+    handle: TextIO, max_length: int = 50_000, *, defer_alphabet_check: bool = False
+) -> Iterator[tuple[str, str]]:
     """IDs are the first header token. Duplicate IDs are retained in record order.
 
     Global uniqueness is not required; storing every ID would violate bounded
-    memory for read collections. Every physical record produces one TSV row.
+    memory for read collections. The batch projector can validate its own
+    alphabet, in which case sequences retain their original case.
     """
     seq_id = None
     parts = []
@@ -46,12 +50,14 @@ def iter_fasta(handle: TextIO, max_length: int = 50_000) -> Iterator[tuple[str, 
         else:
             if seq_id is None:
                 raise ValueError(f"Sequence before FASTA header at line {number}")
-            if line.translate(VALIDATION_TABLE):
-                raise ValueError(f"Invalid nucleotide or whitespace in {seq_id} at line {number}")
+            if not defer_alphabet_check:
+                if line.translate(VALIDATION_TABLE):
+                    raise ValueError(f"Invalid nucleotide or whitespace in {seq_id} at line {number}")
+                line = line.upper()
             length += len(line)
             if length > max_length:
                 raise ValueError(f"Record {seq_id} exceeds {max_length} alignment columns")
-            parts.append(line.upper())
+            parts.append(line)
     if seq_id is not None:
         if not length:
             raise ValueError(f"Empty FASTA record: {seq_id}")

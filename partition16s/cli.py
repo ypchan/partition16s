@@ -15,10 +15,15 @@ from rich_argparse import RawDescriptionRichHelpFormatter
 
 from . import __version__
 from .fasta import iter_fasta, open_text
-from .output import atomic_output, log_event, sha256_file, validated_resume
+from .output import RunProgress, atomic_output, log_event, sha256_file, validated_resume
 from .projection import FIELDS, Projector
 from .reference import REFERENCE_NAME, load_reference
 from .sina import aligned_stream, resolve_sina
+from .workers import projected_batches
+
+DEFAULT_SINA_THREADS = min(
+    16, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+)
 
 HELP_INPUT = """Input: UTF-8 FASTA or FASTA.GZ. --aligned means exactly 50000 columns
 per record in the SILVA 138.2 alignment space. Raw mode requires -r SILVA ARB
@@ -39,9 +44,12 @@ HELP_DEFAULT = """Defaults and consequences:
     Changing modes may change labels; the mode is recorded in the log.
   min-region-coverage=0.50: design threshold, not calibrated confidence.
     Valid range is (0,1]; zero is rejected to avoid calling absent regions.
-  threads=min(16,available CPUs): SINA worker threads only. Python remains
-    single-process; gzip uses the Python standard library (no pigz workers).
+  threads: with --aligned, number of NumPy projection workers (default 1).
+    For raw input, min(16,available CPUs) SINA threads and one projection worker.
+    A single reader streams FASTA and decompresses gzip in input order.
   log=<output>.log; stdout output defaults to partition16s.log.
+  progress-seconds=30: stage changes and timed updates go to stderr and the log.
+    Hashing reports bytes. Projection reports completed records and records/s.
   no overwrite: --force explicitly replaces only a successfully completed
     output. Failure retains existing output. --resume skips only when input,
     database/index, reference, tool, parameters and output hash/schema match.
@@ -96,13 +104,18 @@ def build_parser() -> argparse.ArgumentParser:
         "-t",
         "--threads",
         type=int,
-        default=min(
-            16, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-        ),
-        help="SINA threads (default: %(default)s).",
+        help=f"Maximum projection workers with --aligned (default 1), SINA threads for raw input "
+        f"(default {DEFAULT_SINA_THREADS} here).",
     )
     optional.add_argument("--sina", default="sina", help="SINA executable (default: %(default)s).")
     optional.add_argument("--log", help="Append log (default: <output>.log or partition16s.log).")
+    optional.add_argument(
+        "--progress-seconds",
+        type=int,
+        default=30,
+        metavar="N",
+        help="Seconds between progress updates to stderr and the log (default: %(default)s).",
+    )
     optional.add_argument(
         "--resume", action="store_true", help="Skip only a fully verified matching output (default: false)."
     )
@@ -119,8 +132,12 @@ def timestamp() -> str:
 def validate_paths(args, parser):
     if not args.input or not args.output:
         parser.error("-i/--input and -o/--output are required")
+    if args.threads is None:
+        args.threads = 1 if args.aligned else DEFAULT_SINA_THREADS
     if args.threads < 1:
         parser.error("--threads must be >= 1")
+    if args.progress_seconds < 1:
+        parser.error("--progress-seconds must be >= 1")
     if not math.isfinite(args.min_region_coverage) or not 0 < args.min_region_coverage <= 1:
         parser.error("--min-region-coverage must be > 0 and <= 1")
     if args.input == "-" and not args.aligned:
@@ -154,11 +171,7 @@ def validate_paths(args, parser):
     return inputs, log, output
 
 
-def run(args, parser, console: Console) -> int:
-    started = time.perf_counter()
-    started_at = timestamp()
-    inputs, log, output = validate_paths(args, parser)
-    reference = load_reference()
+def run_identity(args, reference, inputs: list[Path], progress: RunProgress) -> dict:
     identity = {
         "version": __version__,
         "map": reference.map_sha256,
@@ -166,70 +179,117 @@ def run(args, parser, console: Console) -> int:
         "aligned": args.aligned,
         "coverage_mode": args.coverage_mode,
         "threshold": args.min_region_coverage,
-        "threads": args.threads if not args.aligned else 1,
-        "inputs": {str(p): sha256_file(p) for p in inputs},
+        "inputs": {str(p): sha256_file(p, progress) for p in inputs},
     }
     if not args.aligned:
+        progress.begin("check_sina", "files")
         executable, sina_version = resolve_sina(args.sina)
+        identity["threads"] = args.threads
         identity["sina"] = {
             "executable": executable,
             "version": sina_version,
-            "sha256": sha256_file(Path(executable)),
+            "sha256": sha256_file(Path(executable), progress, "hash_sina"),
         }
-    if args.resume and output and validated_resume(output, log, identity):
-        console.print("[green]Verified completed output; skipped.[/green]")
-        return 0
-    if output and output.exists() and not args.force:
-        raise FileExistsError(
-            f"Output exists: {output}; use --resume for matching data or --force to restart"
-        )
+    return identity
+
+
+def validate_raw_input(path: str, progress: RunProgress) -> int:
+    progress.begin("validate_raw", "records", path=Path(path))
+    count = 0
+    with open_text(path) as handle:
+        for seq_id, sequence in iter_fasta(handle):
+            if any(g in sequence for g in "-.~"):
+                raise ValueError(f"Raw input contains alignment gaps: {seq_id}")
+            count += 1
+            if count % 1024 == 0:
+                progress.update(count)
+    if not count:
+        raise ValueError("Input FASTA contains no records")
+    progress.update(count)
+    return count
+
+
+def run(args, parser, console: Console) -> int:
+    started = time.perf_counter()
+    started_at = timestamp()
+    inputs, log, output = validate_paths(args, parser)
+    workers = args.threads if args.aligned else 1
+    sina_threads = 0 if args.aligned else args.threads
     table = Table(title="partition16s", show_header=False, width=max(36, min(80, console.width // 2)))
+    table.add_column(no_wrap=True)
+    table.add_column()
     for key, value in [
         ("Version", __version__),
         ("Input", args.input),
         ("Mode", args.coverage_mode),
         ("Aligned", str(args.aligned)),
-        ("Threads", str(identity["threads"])),
+        ("Projection workers", str(workers)),
+        ("SINA threads", str(sina_threads)),
     ]:
         table.add_row(key, value)
     console.print(table)
-    log_event(log, "TASK_START", start=started_at, identity=identity)
+    console.print(f"log={log}", markup=False, soft_wrap=True)
+    log_event(
+        log,
+        "TASK_START",
+        start=started_at,
+        version=__version__,
+        input=args.input,
+        output=args.output,
+        aligned=args.aligned,
+        coverage_mode=args.coverage_mode,
+        threshold=args.min_region_coverage,
+        projection_workers=workers,
+        sina_threads=sina_threads,
+        progress_seconds=args.progress_seconds,
+    )
     records = unmapped = 0
     try:
-        expected = None
-        if not args.aligned:
-            # Validate before expensive alignment; catch silent SINA record loss.
-            expected = 0
-            with open_text(args.input) as handle:
-                for seq_id, sequence in iter_fasta(handle):
-                    if any(g in sequence for g in "-.~"):
-                        raise ValueError(f"Raw input contains alignment gaps: {seq_id}")
-                    expected += 1
-            if not expected:
-                raise ValueError("Input FASTA contains no records")
-        context = (
-            open_text(args.input)
-            if args.aligned
-            else aligned_stream(args.input, args.silva_db, executable, args.threads, log)
-        )
-        projector = Projector(reference)
-        with atomic_output(args.output, args.force) as writer:
-            writer.write("\t".join(FIELDS) + "\n")
-            with context as handle:
-                for seq_id, sequence in iter_fasta(handle):
-                    row = projector.row(
-                        seq_id, sequence, args.min_region_coverage, args.coverage_mode, validated=True
-                    )
-                    writer.write("\t".join(row) + "\n")
-                    records += 1
-                    unmapped += row[2] == "NA"
-            if not records:
-                raise ValueError("Aligned FASTA contains no records")
-            if expected is not None and records != expected:
-                raise ValueError(f"SINA emitted {records} records for {expected} input records")
-            # Detect modified inputs/reference during processing before promotion.
-            if identity["inputs"] != {str(p): sha256_file(p) for p in inputs}:
-                raise ValueError("An input/database changed during processing; result not published")
+        with RunProgress(log, console, args.progress_seconds) as progress:
+            reference = load_reference()
+            if output and output.exists() and not (args.resume or args.force):
+                raise FileExistsError(f"Output exists: {output}; use --resume or --force")
+            identity = run_identity(args, reference, inputs, progress)
+            if args.resume and output and validated_resume(output, log, identity, progress):
+                progress.finish_stage()
+                log_event(log, "TASK_SKIP", end=timestamp(), output=str(output))
+                console.print("[green]Verified completed output; skipped.[/green]")
+                return 0
+            if output and output.exists() and not args.force:
+                raise FileExistsError(f"Output failed resume verification: {output}; use --force to restart")
+
+            expected = None if args.aligned else validate_raw_input(args.input, progress)
+            stream = (
+                open_text(args.input)
+                if args.aligned
+                else aligned_stream(
+                    args.input, args.silva_db, identity["sina"]["executable"], sina_threads, log
+                )
+            )
+            projector = Projector(reference)
+            with atomic_output(args.output, args.force) as writer:
+                writer.write("\t".join(FIELDS) + "\n")
+                progress.begin("project", "records", total=expected)
+                with stream as handle:
+                    for text, count, missing in projected_batches(
+                        iter_fasta(handle, defer_alphabet_check=True),
+                        projector,
+                        args.min_region_coverage,
+                        args.coverage_mode,
+                        workers,
+                    ):
+                        writer.write(text)
+                        records += count
+                        unmapped += missing
+                        progress.update(records)
+                if not records:
+                    raise ValueError("Aligned FASTA contains no records")
+                if expected is not None and records != expected:
+                    raise ValueError(f"SINA emitted {records} records for {expected} input records")
+                # Detect modified inputs/reference during processing before promotion.
+                if identity["inputs"] != {str(p): sha256_file(p, progress, "recheck_input") for p in inputs}:
+                    raise ValueError("An input/database changed during processing; result not published")
+            output_hash = sha256_file(output, progress, "hash_output") if output else None
         elapsed = time.perf_counter() - started
         log_event(
             log,
@@ -241,7 +301,9 @@ def run(args, parser, console: Console) -> int:
             end=timestamp(),
             elapsed_s=elapsed,
             records_per_s=records / elapsed,
-            output_sha256=sha256_file(output) if output else None,
+            output_sha256=output_hash,
+            projection_workers=workers,
+            sina_threads=sina_threads,
         )
         console.print(
             f"[green]Completed[/green] records={records} unmapped={unmapped} elapsed_s={elapsed:.3f} records_per_s={records / elapsed:.3f}"
@@ -280,6 +342,6 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except BrokenPipeError:
         return 1
-    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, EOFError, RuntimeError, subprocess.SubprocessError) as exc:
         console.print("ERROR", str(exc), style="red", markup=False)
         return 1

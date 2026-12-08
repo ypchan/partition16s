@@ -32,7 +32,12 @@ def test_original_outputs(alignment, expected_file):
     with open_text(FIXTURES / expected_file) as handle:
         expected = list(csv.DictReader(handle, delimiter="\t"))
     with open_text(FIXTURES / alignment) as handle:
-        actual = [dict(zip(FIELDS, projector.row(i, s))) for i, s in iter_fasta(handle)]
+        records = list(iter_fasta(handle))
+    rows = [projector.row(i, s) for i, s in records]
+    text, count, unmapped = projector.batch_rows(records, 0.5, "envelope")
+    assert text == "".join("\t".join(row) + "\n" for row in rows)
+    assert (count, unmapped) == (len(rows), sum(row[2] == "NA" for row in rows))
+    actual = [dict(zip(FIELDS, row)) for row in rows]
     assert len(actual) == len(expected)
     # Original files need not have the same record ordering as the alignments.
     expected_by_id = {r["asv_id"]: r for r in expected}
@@ -99,3 +104,24 @@ def test_reference_roundtrip():
     row = p.row("reference", seq)
     assert row[1:6] == ["1541", "1", "1541", "1541", "1541"]
     assert row[9] == "V1-V9"
+
+
+def test_mixed_symbols_and_sparse_core_match_scalar_counts():
+    projector = Projector()
+    ref = projector.reference
+    v4 = next(region for region in ref.regions if region.name == "V4")
+    # Interleave all three gaps with upper/lower-case bases and IUPAC ambiguity.
+    alphabet = "-.~aCgTuRySwKmBdHvN"
+    seq = (alphabet * (1 + ref.alignment_length // len(alphabet)))[: ref.alignment_length]
+    expected = tuple(i for i, col in enumerate(ref.columns, 1) if seq[col - 1] not in "-.~")
+    aligned = sum(base not in "-.~" for base in seq)
+    result = projector.project(seq)
+    assert result.positions == expected
+    assert result.aligned_bases == aligned
+    assert result.insertions == aligned - len(expected)
+    assert projector.region_mapping(seq, v4) == (
+        expected[0],
+        expected[-1],
+        sum(v4.start <= pos <= v4.end for pos in expected),
+    )
+    assert projector.region_mapping("." * ref.alignment_length, v4) == (None, None, 0)

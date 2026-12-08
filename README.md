@@ -1,6 +1,6 @@
 # partition16s
 
-Assign 16S rRNA fragments to V1–V9 cores using *E. coli* J01859.1 coordinates, or extract the V4 core from each ASV (amplicon sequence variant). Both commands are included in the local **0.3.4** release candidate.
+Assign 16S rRNA fragments to V1–V9 cores using *E. coli* J01859.1 coordinates, or extract the V4 core from each ASV (amplicon sequence variant). Version **0.3.6** includes both commands.
 
 | Command | Purpose | What `-o` names |
 | --- | --- | --- |
@@ -13,17 +13,27 @@ Both accept raw FASTA with `-r` or an existing SILVA alignment with `--aligned`.
 
 ## Installation
 
-The commands below use Linux or WSL Bash. Start in the project root, the directory containing `pyproject.toml`. With WSL, a Windows drive such as `D:\` is normally available at `/mnt/d/`.
+To install or upgrade directly from GitHub, activate your Python 3.10+ environment and run the following commands. This method requires Git and network access.
+
+```bash
+python -m pip install --upgrade "git+https://github.com/ypchan/partition16s.git@main"
+partition16s.py --version
+```
+
+For a reproducible installation, replace `main` with the full Git commit SHA.
 
 | Dependency | Version or source | Used for |
 | --- | --- | --- |
 | Python | 3.10 or later | Both commands |
+| NumPy | ≥1.24 | Vectorized reference-column selection and gap counts for both commands. Installed by pip. |
 | `rich`, `rich-argparse` | ≥13 and ≥1.4 respectively | Terminal output and formatted help. pip installs these with the package. |
 | `setuptools`, `wheel` | setuptools ≥65.6.3, wheel | Source builds. pip normally provisions the build environment. |
 | SINA | Historical reference runs used 1.7.2 | Aligning raw FASTA only |
 | SILVA SSURef NR99 **138.2 opt** | Exact ARB filename below | Raw alignment. The small coordinate and core-definition tables for prealigned input ship in the Python package. |
 
 ### Install from the project root
+
+From the directory containing `pyproject.toml`, create a virtual environment and install the checkout.
 
 ```bash
 python3 --version
@@ -35,30 +45,30 @@ extractv4 --version
 python -m pip check
 ```
 
-Both version commands should report `0.3.4`. In a new terminal, activate the same environment again. If you already use a Python ≥3.10 Conda environment, run the pip installation inside that environment. The public PyPI release is pending. Use this checkout or one of the local distribution files.
+Both version commands for this checkout should report `0.3.6`. If you already use a Python ≥3.10 Conda environment, run the pip installation inside that environment.
 
 ### Install a distribution or work offline
 
-With the environment active, choose one installation source:
+If you have a local wheel or source distribution, install it in the active environment. To produce these files from a checkout with the development dependencies installed, run `python -m build`.
 
 ```bash
 # Prebuilt wheel
-python -m pip install ./dist/partition16s-0.3.4-py3-none-any.whl
+python -m pip install ./dist/partition16s-0.3.6-py3-none-any.whl
 
 # Alternatively, build from the source distribution
-python -m pip install ./dist/partition16s-0.3.4.tar.gz
+python -m pip install ./dist/partition16s-0.3.6.tar.gz
 ```
 
-The wheel contains the executable modules and reference tables. The checkout and source tarball also contain the example FASTA files under `tests/fixtures/`. Run the examples from the checkout or extracted source directory. To verify the distributions supplied with the checkout, run `(cd dist && sha256sum -c SHA256SUMS)`.
+The wheel contains the executable modules and reference tables. The checkout and source tarball also contain the example FASTA files under `tests/fixtures/`. Run the examples from the checkout or extracted source directory. If your distribution files include a checksum manifest, verify them with `(cd dist && sha256sum -c SHA256SUMS)`.
 
 For a machine without network access, prepare the wheel and its runtime dependencies on a connected machine with a matching Python/platform. Copy the resulting `wheelhouse/` to the offline machine:
 
 ```bash
 # Connected machine, from the checkout
-python -m pip download --only-binary=:all: --dest wheelhouse ./dist/partition16s-0.3.4-py3-none-any.whl
+python -m pip download --only-binary=:all: --dest wheelhouse ./dist/partition16s-0.3.6-py3-none-any.whl
 
 # Offline machine, inside the target Python environment
-python -m pip install --no-index --find-links wheelhouse partition16s==0.3.4
+python -m pip install --no-index --find-links wheelhouse partition16s==0.3.6
 ```
 
 ## Quick start
@@ -112,7 +122,7 @@ On these fixtures the summary changes to `no_v4=6 spanning=2 too_short=3`. The Q
    extractv4 -i asvs.fasta.gz -r "$silva_db" -o v4raw -t 8 --min-length 50
    ```
 
-Each raw command starts its own SINA process with orientation search (`--turn all`) and streams aligned records into the analysis. To run **both analyses from a single alignment**, supply the same saved, unfiltered 50,000-column FASTA to both using `--aligned`. Python processes the alignment one record at a time. `-t` controls SINA threads. V4 slicing itself is single-threaded.
+Each raw command starts its own SINA process with orientation search (`--turn all`) and passes `-t` to SINA. To run **both analyses from a single alignment**, supply the same saved, unfiltered 50,000-column FASTA to both using `--aligned`. For the prealigned region caller, `-t` sets the maximum number of concurrent projection workers. V4 slicing is single-threaded.
 
 ## Input format
 
@@ -148,10 +158,11 @@ Use flags for scripts. The installed names `partition16s`, `partition16s.py` and
 | `-r`, `--silva-db` | Both | Decompressed SILVA ARB, required for raw input. Choose either `-r` or `--aligned`. |
 | `--aligned` | Both | Input is already aligned. Bypasses SINA. |
 | `--sina` | Both | SINA executable name or path for raw input. Default `sina` on `PATH`. |
-| `-t`, `--threads` | Both | Positive integer for raw SINA alignment. Default for caller is the smaller of 16 and available CPUs. Extractor defaults to 1. |
+| `-t`, `--threads` | Both | For `partition16s --aligned`, maximum projection workers (default 1). For raw input, SINA threads (caller default is the smaller of 16 and available CPUs, extractor default 1). |
 | `--coverage-mode` | Caller | `envelope` (default) or `observed`, defined below |
 | `--min-region-coverage` | Caller | Fraction in `(0, 1]`, default 0.50. Applies to each region label. |
 | `--log` | Caller | Append-only log. Default `<output>.log`, or `partition16s.log` when writing TSV to stdout. |
+| `--progress-seconds N` | Caller | Positive integer in seconds (default 30). Stage changes appear immediately. Timed updates go to both stderr and the log, including while waiting for input. |
 | `--resume` | Caller | Reuse a fully verified previous output. Requires file input and file output. |
 | `--force` | Caller | Replace an existing file after successfully completing the new result. |
 | `--min-length BP` | Extractor | Positive integer, default 50. Applies to both output FASTA files after gap removal. A fragment exactly at the cutoff passes. |
@@ -191,6 +202,18 @@ J01859.1	466	341	806	466	466	1.000000	0	0	V3-V4	V3:1.000,V4:1.000
 | `region_coverage` | Comma-separated `region:fraction` values for all cores with positive coverage, including those below the threshold. Rounded to three decimals after thresholding. `NA` for no overlap. |
 
 A `.gz` output suffix selects gzip compression. File output is published after successful validation. `--resume` checks input, reference and parameter identity, output SHA256, header and row count against the completion log. Keep that log with the TSV. Streaming to stdout can leave partial output if a run fails. Diagnostics go to stderr and the log. In raw mode, a mismatch between input and aligned record counts fails the run.
+
+For a large prealigned run in an allocation with 30 CPUs:
+
+```bash
+partition16s.py --aligned --threads 30 -i community.aligned.fasta.gz \
+    -o community.regions.tsv
+
+# From another terminal in the same working directory
+tail -F community.regions.tsv.log
+```
+
+`TASK_START` records the worker settings before file hashing. `TASK_PROGRESS` names the current stage. `hash_input`, `recheck_input` and `hash_output` report bytes of the on-disk file. During `project`, `records` counts ASVs written to the output stream and `records_per_s` is the mean rate since the stage began. The total number of prealigned records is initially unknown. A waiting input stream can therefore produce repeated counts. `TASK_DONE` records the final count and output checksum. A different worker count or reporting interval can reuse a verified prealigned output from the same version with `--resume`.
 
 ## V4 extraction output
 
@@ -244,6 +267,34 @@ Identical V4 fragments from different ASVs retain their individual IDs. For abun
 | Duplicate ASV ID | Check the first header token. Keep unique IDs consistent between the FASTA and abundance table. |
 | Existing output | For `extractv4`, supply a new directory. For `partition16s`, use `--resume` to verify an existing file or `--force` to replace it after success. |
 | Few V4 records | Inspect `status`, `fragment_bp`, `fasta_action`, `observed_fraction` and `ambiguous_bp`. The summary counts sub-threshold fragments under `too_short`. |
+| An existing 0.3.5 run shows `Threads 1` and a quiet log | In that version prealigned projection is serial and the log has no periodic updates. In the output directory, check whether the size of `.<output-name>.*.tmp` grows. Installation of 0.3.6 takes effect on the next invocation. |
+
+## Performance on prealigned FASTA
+
+Both commands stream records and use NumPy to select 1,541 homologous reference columns from each 50,000-column alignment. The region caller checks and counts all non-gap symbols, including insertions. The prealigned caller can project bounded batches concurrently and writes TSV rows in FASTA order, including duplicate IDs. A single reader handles FASTA and gzip decompression, and one writer emits the ordered TSV. Throughput depends on those stages as well as the projection workers. Neither command requires pandas. The V4 extractor computes endpoints and occupied core sites from reference columns, then slices the original alignment to preserve internal insertions.
+
+For the 0.3.6 check, 21 bundled aligned fixture sequences were cycled into a gzip level 1 file with 16,384 distinct record IDs and 50,000 columns per record. On a local machine with 16 available logical CPUs, Python 3.10.13 and NumPy 1.24.3, the median wall times for the installed `partition16s.py --aligned` command in envelope mode were:
+
+| Installed caller | Requested `--threads` | Median wall time |
+| --- | ---: | ---: |
+| 0.3.5 | 30 (one effective worker) | 2.54 s |
+| 0.3.6 | 1 | 1.97 s |
+| 0.3.6 | 30 (worker limit) | 2.10 s |
+
+Each case had one warm-up and three timed CLI processes in rotating order. Timings include startup, gzip input, checksums and writing an uncompressed TSV. All outputs matched byte for byte. A single worker was fastest on this input. These timings cover local fixtures only.
+
+Historical single-worker elapsed times in seconds, including interpreter startup, input validation, file I/O and output writing:
+
+| Command and input | 0.3.4 | 0.3.5 | Speedup |
+| --- | ---: | ---: | ---: |
+| Caller, envelope, FASTA | 1.157 | 0.903 | 1.28× |
+| Caller, observed, FASTA | 1.131 | 0.895 | 1.26× |
+| Extractor, FASTA | 0.843 | 0.520 | 1.62× |
+| Caller, envelope, FASTA.gz | 1.125 | 0.872 | 1.29× |
+| Caller, observed, FASTA.gz | 1.137 | 0.897 | 1.27× |
+| Extractor, FASTA.gz | 1.006 | 0.730 | 1.38× |
+
+The benchmark cycled through the 28 aligned records in the bundled FASTA fixtures to make 4,096 unique IDs, each with 50,000 columns. Both versions read the same plain FASTA or gzip level 1 copy and wrote uncompressed results on a local temporary filesystem. Values are medians of three new CLI processes per case after one warm-up, with version order alternated. Python 3.10.13 and NumPy 1.24.3 were used. Region TSVs, both V4 FASTAs and V4 QC TSVs matched byte for byte. With only eight records, NumPy startup increased median wall time from 0.132 to 0.194 s for the caller and from 0.069 to 0.181 s for the extractor. These measurements cover prealigned inputs only.
 
 ## Development and validation
 
@@ -256,4 +307,4 @@ python -m ruff check partition16s tests
 python -m build
 ```
 
-The `dev` extra includes pytest ≥8, build ≥1, twine ≥5 and Ruff ≥0.6. Tests cover 35 historical result rows, coordinate projection, V4 selection, length-filter boundaries and mock SINA process handling. Prealigned fixture results above were checked with the installed 0.3.4 wheel. End-to-end raw alignment with a real SINA installation and external ARB remains unverified in this environment.
+The `dev` extra includes pytest ≥8, build ≥1, twine ≥5 and Ruff ≥0.6. Tests cover historical result rows, coordinate projection, V4 selection, length-filter boundaries and mock SINA process handling. The 0.3.6 regressions exercise overlapping projection workers, both coverage modes against the single-record implementation, ordered output on gzip input, invalid symbols, verified resume and live log updates while stdin remains open. End-to-end raw alignment with a real SINA installation and external ARB remains unverified in this environment.

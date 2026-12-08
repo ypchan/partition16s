@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from partition16s import __version__
 from partition16s.extract_v4 import main
 from partition16s.fasta import iter_fasta
 from partition16s.reference import load_reference
@@ -139,4 +140,4 @@ def test_installed_extractor(name):
     if not command.is_file():
         pytest.skip("Run this check after installation")
     result = subprocess.run([str(command), "--version"], check=True, capture_output=True, text=True)
-    assert result.stdout.strip() == f"{name} 0.3.4"
+    assert result.stdout.strip() == f"{name} {__version__}"
