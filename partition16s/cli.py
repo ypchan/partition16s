@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 from rich.console import Console
@@ -15,7 +14,7 @@ from rich_argparse import RawDescriptionRichHelpFormatter
 
 from . import __version__
 from .fasta import iter_fasta, open_text
-from .output import RunProgress, atomic_output, sha256_file, validated_resume
+from .output import RunProgress, atomic_output, sha256_file, timestamp, validated_resume
 from .projection import FIELDS, Projector
 from .reference import REFERENCE_NAME, load_reference
 from .reporting import format_log_stream
@@ -143,10 +142,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="Atomically replace existing output on success (default: false)."
     )
     return parser
-
-
-def timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def validate_paths(args, parser):

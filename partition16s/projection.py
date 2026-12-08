@@ -1,6 +1,7 @@
 """Sparse reference projection; envelope and observed coverage stay distinct."""
 
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -157,11 +158,10 @@ class Projector:
         )
         return ["NA" if v is None else str(v) for v in values]
 
-    def batch_rows(self, records: list[tuple[str, str]], threshold: float, mode: str) -> tuple[str, int, int]:
-        """Validate and project a batch. Input may contain lowercase bases."""
-        self._validate_assignment(threshold, mode)
-        if not records:
-            return "", 0, 0
+    def _map_batch(
+        self, records: list[tuple[str, str]]
+    ) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Validate complete alignments and gather their occupied reference columns."""
         width = self.reference.alignment_length
         aligned_counts = []
         sequences = []
@@ -184,6 +184,27 @@ class Projector:
         counts = np.count_nonzero(mapped, axis=1)
         starts = mapped.argmax(axis=1) + 1
         ends = len(self._columns) - mapped[:, ::-1].argmax(axis=1)
+        return aligned_counts, mapped, counts, starts, ends
+
+    def batch_region_mapping(
+        self, records: list[tuple[str, str]], region: Region
+    ) -> Iterator[tuple[int | None, int | None, int]]:
+        """Yield whole-ASV endpoints and the number of occupied sites in one core."""
+        if not records:
+            return
+        _, mapped, counts, starts, ends = self._map_batch(records)
+        core = np.count_nonzero(mapped[:, region.start - 1 : region.end], axis=1)
+        for count, start, end, occupied in zip(
+            counts.tolist(), starts.tolist(), ends.tolist(), core.tolist()
+        ):
+            yield (start, end, occupied) if count else (None, None, 0)
+
+    def batch_rows(self, records: list[tuple[str, str]], threshold: float, mode: str) -> tuple[str, int, int]:
+        """Validate and project a batch. Input may contain lowercase bases."""
+        self._validate_assignment(threshold, mode)
+        if not records:
+            return "", 0, 0
+        aligned_counts, mapped, counts, starts, ends = self._map_batch(records)
         if mode == "observed":
             overlaps = np.column_stack(
                 [np.count_nonzero(mapped[:, r.start - 1 : r.end], axis=1) for r in self.reference.regions]

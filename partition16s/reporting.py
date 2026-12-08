@@ -1,4 +1,4 @@
-"""Readable progress for the region caller and its existing structured logs."""
+"""Readable progress for region assignment, V4 extraction and existing logs."""
 
 import json
 from datetime import datetime
@@ -17,9 +17,12 @@ STAGES = {
     "recheck_input": "Recheck input",
     "hash_output": "Hash output",
     "project": "Assign regions",
+    "extract_v4": "Extract V4",
     "validate_raw": "Check raw FASTA",
     "check_sina": "Check SINA",
     "hash_sina": "Hash SINA",
+    "hash_db": "Hash database",
+    "hash_index": "Hash SINA index",
     "resume_scan_log": "Read run log",
     "resume_hash_output": "Check saved TSV",
     "resume_check_rows": "Count saved rows",
@@ -49,14 +52,15 @@ def _progress_detail(record: dict, phase: str) -> str:
     total = record.get("total_" + unit)
     elapsed = record["elapsed_s"]
     stage = record["stage"]
+    action = {"project": " written", "extract_v4": " processed"}.get(stage, "")
     if phase == "start":
         if unit == "bytes":
             return f"{Path(record['path']).name} ({byte_size(total)})"
-        if stage == "project":
+        if action:
             return f"Reading aligned FASTA ({total:,} ASVs expected)" if total else "Reading aligned FASTA"
         return Path(record["path"]).name if record.get("path") else "Starting"
     if not count:
-        waiting = "Waiting for first output batch" if stage == "project" else "In progress"
+        waiting = "Waiting for first output batch" if action else "In progress"
         return f"{waiting}  |  elapsed {duration(elapsed)}"
 
     rate = record.get(unit + "_per_s", 0)
@@ -65,9 +69,7 @@ def _progress_detail(record: dict, phase: str) -> str:
         speed = byte_size(rate, 1) + "/s"
     else:
         noun = {"records": "ASVs", "lines": "lines", "files": "files"}[unit]
-        quantity = f"{count:,} {noun}"
-        if stage == "project":
-            quantity += " written"
+        quantity = f"{count:,} {noun}{action}"
         speed = f"{rate:,.0f} {noun}/s" if rate >= 1 else f"{rate:.2f} {noun}/s"
 
     if phase == "end":
@@ -78,7 +80,7 @@ def _progress_detail(record: dict, phase: str) -> str:
         elif unit == "bytes":
             quantity += f" of {byte_size(total)} ({count / total:.1%})"
         else:
-            quantity = f"{count:,}/{total:,} {noun}" + (" written" if stage == "project" else "")
+            quantity = f"{count:,}/{total:,} {noun}{action}"
             quantity += f" ({count / total:.1%})"
     details = [quantity, speed, f"elapsed {duration(elapsed)}"]
     if count < (total or 0) and "eta_s" in record:
@@ -103,14 +105,20 @@ def format_event(record: dict) -> str:
     event = record["event"]
     stamp = record.get("time") or record.get("end") or record["start"]
     local = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone()
+    tool = record.get("tool", "partition16s")
     if event == "TASK_START":
         workers = record["projection_workers"]
-        settings = [record["coverage_mode"], f"{workers} projection worker{'s' if workers != 1 else ''}"]
+        if tool == "extractv4":
+            settings = [f"minimum {record['min_length']} bp", f"{workers} extraction worker"]
+        else:
+            settings = [record["coverage_mode"], f"{workers} projection worker"]
+        if workers != 1:
+            settings[-1] += "s"
         settings.insert(
             0, "aligned FASTA" if record["aligned"] else f"SINA ({record['sina_threads']} threads)"
         )
         lines = [
-            f"partition16s {record['version']}  |  {local:%Y-%m-%d %H:%M:%S %z}",
+            f"{tool} {record['version']}  |  {local:%Y-%m-%d %H:%M:%S %z}",
             "  Mode    " + "  |  ".join(settings),
             f"  Input   {record['input']}",
             f"  Output  {record['output']}",
@@ -123,17 +131,21 @@ def format_event(record: dict) -> str:
         detail = _progress_detail(record, progress_phase(record))
     elif event == "TASK_DONE":
         name = "Completed"
-        detail = (
-            f"{record['records']:,} ASVs  |  {record['unmapped']:,} unmapped"
-            f"  |  elapsed {duration(record['elapsed_s'])}"
+        outcomes = (
+            " ".join(f"{key}={count}" for key, count in sorted(record["counts"].items()))
+            if tool == "extractv4"
+            else f"{record['unmapped']:,} unmapped"
         )
+        detail = f"{record['records']:,} ASVs  |  {outcomes}  |  elapsed {duration(record['elapsed_s'])}"
         if "records_per_s" in record:
             detail += f"  |  {record['records_per_s']:,.0f} ASVs/s overall"
     elif event == "TASK_SKIP":
         name, detail = "Verified", "Existing result matches (skipped)"
     elif event == "TASK_FAIL":
         name = "Failed"
-        detail = f"{record.get('error') or record['error_type']}  |  {record['records']:,} ASVs written"
+        detail = record.get("error") or record["error_type"]
+        if "records" in record:
+            detail += f"  |  {record['records']:,} ASVs written"
     else:
         raise ValueError(f"Unknown log event {event}")
     return f"{local:%H:%M:%S}  {name:<16}  {detail}"

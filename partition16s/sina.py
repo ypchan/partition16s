@@ -15,7 +15,15 @@ def resolve_sina(executable: str) -> tuple[str, str]:
 
 
 @contextmanager
-def aligned_stream(input_path: str, database: str, executable: str, threads: int, log: Path):
+def aligned_stream(
+    input_path: str,
+    database: str,
+    executable: str,
+    threads: int,
+    log: Path,
+    *,
+    failure_log: Path | None = None,
+):
     """No shell and no piped stderr; errors never publish a completed output.
 
     SINA supports gzipped FASTA directly. Threads belong to SINA, not Python
@@ -48,7 +56,7 @@ def aligned_stream(input_path: str, database: str, executable: str, threads: int
             yield process.stdout
             code = process.wait()
             if code:
-                raise RuntimeError(f"SINA failed with exit code {code}; see {log}")
+                raise RuntimeError(f"SINA failed with exit code {code}; see {failure_log or log}")
         finally:
             if process.stdout:
                 process.stdout.close()

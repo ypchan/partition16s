@@ -1,14 +1,19 @@
 import csv
+import gzip
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
-from partition16s import __version__
+from partition16s import __version__, extract_v4
 from partition16s.extract_v4 import main
 from partition16s.fasta import iter_fasta
 from partition16s.reference import load_reference
+from partition16s.workers import BATCH_SIZE
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -28,7 +33,7 @@ def test_default_help_lists_flags(capsys):
         main(["--help"])
     assert stopped.value.code == 0
     help_text = capsys.readouterr().out
-    for flag in ("-i", "-r", "-o", "-t", "--aligned"):
+    for flag in ("-i", "-r", "-o", "-t", "--aligned", "--log", "--progress-seconds", "--total-records"):
         assert flag in help_text
 
 
@@ -97,10 +102,115 @@ def test_ungapped_length_filter_for_both_outputs(tmp_path, length_args, cutoff):
 def test_duplicate_ids_and_wrong_width_do_not_publish(tmp_path):
     out = tmp_path / "core"
     source = tmp_path / "input.fa"
-    for data in [">a\nACGT\n", (">a\n" + "-" * 50_000 + "\n") * 2]:
+    for data in [">a\nACGT\n", (">a\n" + "-" * 50_000 + "\n") * 2, ">outside_core\n!" + "-" * 49_999 + "\n"]:
         source.write_text(data)
         assert main(["--aligned", "-i", str(source), "-o", str(out)]) == 1
         assert not out.exists()
+        log = (tmp_path / "core.log").read_text()
+        assert "Failed" in log and "Completed" not in log
+
+
+def test_parallel_v4_batches_match_serial_outputs_in_order(tmp_path, monkeypatch):
+    reference = list(records(FIXTURES / "vregion_boundary_test.silva_align.fasta").values())
+    seq_ids = [f'ASV"{i}' for i in range(BATCH_SIZE + 1)]
+    source = tmp_path / "aligned.fa.gz"
+    with gzip.open(source, "wt") as handle:
+        for i, seq_id in enumerate(seq_ids):
+            handle.write(f">{seq_id}\n{reference[i % len(reference)].lower()}\n")
+    serial, parallel = tmp_path / "serial", tmp_path / "parallel"
+    assert main(["aligned", str(source), str(serial)]) == 0
+    both_running, second_done = Barrier(2), Event()
+    original = extract_v4.extract_batch
+
+    def reordered_finish(batch, **kwargs):
+        both_running.wait(timeout=5)
+        if batch[0][0] == seq_ids[0]:
+            assert second_done.wait(timeout=5)
+        else:
+            second_done.set()
+        return original(batch, **kwargs)
+
+    monkeypatch.setattr(extract_v4, "extract_batch", reordered_finish)
+    assert (
+        main(["--aligned", "-i", str(source), "-o", str(parallel), "-t", "12", "--total-records", "1"]) == 0
+    )
+    for name in ("v4.fasta", "v4.partial.fasta", "v4.qc.tsv"):
+        assert (parallel / name).read_bytes() == (serial / name).read_bytes()
+    assert list(rows(parallel)) == seq_ids
+    assert "12 extraction workers" in (tmp_path / "parallel.log").read_text()
+
+
+def test_v4_heartbeat_and_counts_before_eof(tmp_path):
+    out = tmp_path / "out.fasta"
+    log = tmp_path / "progress" / "v4.log"
+    n = 2 * BATCH_SIZE
+    args = [
+        "--aligned",
+        "-i",
+        "-",
+        "-o",
+        str(out),
+        "-t",
+        "2",
+        "--log",
+        str(log),
+        "--progress-seconds",
+        "1",
+        "--total-records",
+        str(n + 1),
+    ]
+    process = subprocess.Popen(
+        [sys.executable, "-m", "partition16s.extract_v4", *args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def wait_for(pattern):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            if log.exists() and re.search(pattern, log.read_text()):
+                return
+            if process.poll() is not None:
+                pytest.fail(process.stderr.read())
+            time.sleep(0.05)
+        pytest.fail(f"Missing live V4 update: {pattern}")
+
+    try:
+        wait_for("Waiting for first output batch")
+        for i in range(n):
+            process.stdin.write(f">r{i}\n" + "-" * 50_000 + "\n")
+        process.stdin.write(">last\n")
+        process.stdin.flush()
+        wait_for(rf"[1-9]\d*/{n + 1} ASVs processed .*ETA")
+        assert not out.exists()
+        stdout, stderr = process.communicate("-" * 50_000 + "\n", timeout=12)
+        assert process.returncode == 0 and not stdout, stderr
+        assert stderr == log.read_text() and "\x1b" not in stderr
+        assert "Completed" in stderr and f"unmapped={n + 1}" in stderr
+        assert len(rows(out)) == n + 1
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+
+
+def test_v4_progress_arguments_and_log_aliases(tmp_path):
+    source = tmp_path / "source.fa"
+    source.write_text(">r\n" + "-" * 50_000 + "\n")
+    out = tmp_path / "results"
+    args = ["--aligned", "-i", str(source), "-o", str(out)]
+    for options in (
+        ["--log", str(source)],
+        ["--log", str(out / "run.log")],
+        ["--progress-seconds", "0"],
+        ["--total-records", "-1"],
+    ):
+        with pytest.raises(SystemExit) as stopped:
+            main([*args, *options])
+        assert stopped.value.code == 2
+    assert not out.exists() and list(tmp_path.iterdir()) == [source]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable stub")
@@ -117,6 +227,8 @@ def test_raw_ids_reconciled_and_process_failure(tmp_path):
         exe.write_text(
             f"#!{sys.executable}\nimport sys\n"
             "if '--version' in sys.argv:\n print('mock'); sys.exit(0)\n"
+            f"assert sys.argv[sys.argv.index('-p') + 1] == {('8' if code else '1')!r}\n"
+            "print('SINA fixture diagnostic', file=sys.stderr)\n"
             f"print('>returned'); print({seq!r}); sys.exit({code})\n"
         )
         exe.chmod(0o755)
@@ -132,6 +244,9 @@ def test_raw_ids_reconciled_and_process_failure(tmp_path):
         else:
             assert rc == 1
             assert not out.exists()
+            log = (tmp_path / "out9.log").read_text()
+            assert "SINA (8 threads)" in log and "1 extraction worker" in log
+            assert "Failed" in log and "SINA fixture diagnostic" in log
 
 
 @pytest.mark.parametrize("name", ["extractv4", "extract-v4"])

@@ -20,6 +20,10 @@ from .projection import FIELDS
 from .reporting import EVENT_PREFIX, ProgressDisplay, format_event
 
 
+def timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 class RunProgress:
     """Report stage changes and wall-clock heartbeats even during a blocked read."""
 
@@ -48,7 +52,7 @@ class RunProgress:
         record = {"event": event, **values}
         message = format_event(record)
         lines = []
-        if self.log_format == "json" or event == "TASK_DONE":
+        if self.log_format == "json" or (event == "TASK_DONE" and "identity" in record):
             if self.log_format == "text":
                 record["text_summary"] = True
             lines.append(EVENT_PREFIX + json.dumps(record, sort_keys=True))

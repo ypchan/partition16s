@@ -1,6 +1,6 @@
 # partition16s
 
-Assign 16S rRNA fragments to V1–V9 cores using *E. coli* J01859.1 coordinates, or extract the V4 core from each ASV (amplicon sequence variant). Version **0.3.7** includes both commands.
+Assign 16S rRNA fragments to V1–V9 cores using *E. coli* J01859.1 coordinates, or extract the V4 core from each ASV (amplicon sequence variant). Version **0.3.8** includes both commands.
 
 | Command | Purpose | What `-o` names |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ extractv4 --version
 python -m pip check
 ```
 
-Both version commands for this checkout should report `0.3.7`. If you already use a Python ≥3.10 Conda environment, run the pip installation inside that environment.
+Both version commands for this checkout should report `0.3.8`. If you already use a Python ≥3.10 Conda environment, run the pip installation inside that environment.
 
 ### Install a distribution or work offline
 
@@ -53,10 +53,10 @@ If you have a local wheel or source distribution, install it in the active envir
 
 ```bash
 # Prebuilt wheel
-python -m pip install ./dist/partition16s-0.3.7-py3-none-any.whl
+python -m pip install ./dist/partition16s-0.3.8-py3-none-any.whl
 
 # Alternatively, build from the source distribution
-python -m pip install ./dist/partition16s-0.3.7.tar.gz
+python -m pip install ./dist/partition16s-0.3.8.tar.gz
 ```
 
 The wheel contains the executable modules and reference tables. The checkout and source tarball also contain the example FASTA files under `tests/fixtures/`. Run the examples from the checkout or extracted source directory. If your distribution files include a checksum manifest, verify them with `(cd dist && sha256sum -c SHA256SUMS)`.
@@ -65,10 +65,10 @@ For a machine without network access, prepare the wheel and its runtime dependen
 
 ```bash
 # Connected machine, from the checkout
-python -m pip download --only-binary=:all: --dest wheelhouse ./dist/partition16s-0.3.7-py3-none-any.whl
+python -m pip download --only-binary=:all: --dest wheelhouse ./dist/partition16s-0.3.8-py3-none-any.whl
 
 # Offline machine, inside the target Python environment
-python -m pip install --no-index --find-links wheelhouse partition16s==0.3.7
+python -m pip install --no-index --find-links wheelhouse partition16s==0.3.8
 ```
 
 ## Quick start
@@ -122,7 +122,7 @@ On these fixtures the summary changes to `no_v4=6 spanning=2 too_short=3`. The Q
    extractv4 -i asvs.fasta.gz -r "$silva_db" -o v4raw -t 8 --min-length 50
    ```
 
-Each raw command starts its own SINA process with orientation search (`--turn all`) and passes `-t` to SINA. To run **both analyses from a single alignment**, supply the same saved, unfiltered 50,000-column FASTA to both using `--aligned`. For the prealigned region caller, `-t` sets the maximum number of concurrent projection workers. V4 slicing is single-threaded.
+Each raw command starts its own SINA process with orientation search (`--turn all`) and passes `-t` to SINA. To run **both analyses from a single alignment**, supply the same saved, unfiltered 50,000-column FASTA to both using `--aligned`. In this mode, `-t` sets the maximum number of concurrent region assignment or V4 extraction workers.
 
 ## Input format
 
@@ -158,21 +158,21 @@ Use flags for scripts. The installed names `partition16s`, `partition16s.py` and
 | `-r`, `--silva-db` | Both | Decompressed SILVA ARB, required for raw input. Choose either `-r` or `--aligned`. |
 | `--aligned` | Both | Input is already aligned. Bypasses SINA. |
 | `--sina` | Both | SINA executable name or path for raw input. Default `sina` on `PATH`. |
-| `-t`, `--threads` | Both | For `partition16s --aligned`, maximum projection workers (default 1). For raw input, SINA threads (caller default is the smaller of 16 and available CPUs, extractor default 1). |
+| `-t`, `--threads` | Both | With `--aligned`, maximum number of assignment or extraction workers (default 1). For raw input, SINA threads (caller default is the smaller of 16 and available CPUs, extractor default 1) with one downstream worker. |
 | `--coverage-mode` | Caller | `envelope` (default) or `observed`, defined below |
 | `--min-region-coverage` | Caller | Fraction in `(0, 1]`, default 0.50. Applies to each region label. |
-| `--log` | Caller | Append-only log. Default `<output>.log`, or `partition16s.log` when writing TSV to stdout. |
+| `--log` | Both | Append live progress to this file. Default `<output>.log`, or `partition16s.log` when writing the region TSV to stdout. |
 | `--log-format {text,json}` | Caller | Default `text` writes readable progress. Choose `json` for the prefixed structured events used in 0.3.6. Both support verified resume. |
 | `--format-log` | Caller | Render a log from stdin to stdout. Accepts 0.3.6 structured logs and current text or structured logs. |
-| `--progress-seconds N` | Caller | Positive integer in seconds (default 30). Stage changes appear immediately. Timed updates go to both stderr and the log, including while waiting for input. |
-| `--total-records N` | Caller | Optional known ASV count for percentages and ETA in prealigned projection or when viewing structured logs. A display hint that does not affect output, validation or resume. |
+| `--progress-seconds N` | Both | Positive integer in seconds (default 30). Stage changes appear immediately. Timed updates go to both stderr and the log, including while waiting for input. |
+| `--total-records N` | Both | Supply a known ASV count for percentages and ETA on prealigned input. The caller also accepts this display hint when viewing structured logs. |
 | `--resume` | Caller | Reuse a fully verified previous output. Requires file input and file output. |
 | `--force` | Caller | Replace an existing file after successfully completing the new result. |
 | `--min-length BP` | Extractor | Positive integer, default 50. Applies to both output FASTA files after gap removal. A fragment exactly at the cutoff passes. |
 | `-h`, `--help`, `--version` | Both | Show CLI help or installed version |
 | `--help_input`, `--help_default`, `--reference-info` | Caller | Show detailed input rules, parameter defaults or JSON with the reference name, dimensions and checksums |
 
-The extractor also accepts `extractv4 raw INPUT ARB OUTDIR [THREADS]` and `extractv4 aligned INPUT OUTDIR`. Both accept `--min-length BP`. Use a fresh directory for each extraction.
+The extractor also accepts `extractv4 raw INPUT ARB OUTDIR [THREADS]` and `extractv4 aligned INPUT OUTDIR [-t N]`. Both accept `--min-length BP` and the logging options. Use a fresh directory for each extraction.
 
 ## Region assignment output
 
@@ -236,6 +236,17 @@ The text log keeps one structured completion record for `--resume` alongside the
 
 ## V4 extraction output
 
+For a prealigned extraction with 12 workers, use a new output directory. A name ending in `.fasta` is also treated as a directory.
+
+```bash
+extractv4 --aligned -i community.aligned.fasta.gz -o community.v4 --threads 12
+
+# From another terminal in the same working directory
+tail -F community.v4.log
+```
+
+The live log appears beside the requested directory as soon as extraction starts. It reports the number of ASVs processed into QC, the rate and elapsed time every 30 seconds. If the aligned ASV count is known, `--total-records N` adds a percentage and ETA without a counting pass. The complete directory appears after success, with spanning fragments in `community.v4/v4.fasta`. A failed run leaves its diagnostic in the live log.
+
 The target is the **V4 core**, J01859.1 positions **576–682** (107 reference sites) within the wider 515F/806R amplicon. These positions map to SILVA alignment columns **15,646–21,776**, inclusive. The extractor takes `aligned_seq[15645:21776]`, removes gaps and converts U to T. Query insertions between the boundary columns are retained. Missing bases are never filled. The observed fraction uses 107 as its denominator, while the length filter counts all extracted bases, including insertions and IUPAC ambiguity symbols.
 
 | File in the output directory | Contents |
@@ -287,10 +298,11 @@ Identical V4 fragments from different ASVs retain their individual IDs. For abun
 | Existing output | For `extractv4`, supply a new directory. For `partition16s`, use `--resume` to verify an existing file or `--force` to replace it after success. |
 | Few V4 records | Inspect `status`, `fragment_bp`, `fasta_action`, `observed_fraction` and `ambiguous_bp`. The summary counts sub-threshold fragments under `too_short`. |
 | An existing 0.3.5 run shows `Threads 1` and a quiet log | In that version prealigned projection is serial and the log has no periodic updates. In the output directory, check whether the size of `.<output-name>.*.tmp` grows. An upgraded caller takes effect on the next invocation. |
+| An existing `extractv4` run from 0.3.7 or earlier is silent | Those versions extract serially from aligned input and print counts at completion. In the output parent directory, run `ls -l -- .<output-name>.*/v4.qc.tsv` with the actual directory name. Size and modification time track staged QC output. On success the file moves to `<output-name>/v4.qc.tsv`. |
 
 ## Performance on prealigned FASTA
 
-Both commands stream records and use NumPy to select 1,541 homologous reference columns from each 50,000-column alignment. The region caller checks and counts all non-gap symbols, including insertions. The prealigned caller can project bounded batches concurrently and writes TSV rows in FASTA order, including duplicate IDs. A single reader handles FASTA and gzip decompression, and one writer emits the ordered TSV. Throughput depends on those stages as well as the projection workers. Neither command requires pandas. The V4 extractor computes endpoints and occupied core sites from reference columns, then slices the original alignment to preserve internal insertions.
+Both commands stream records and use NumPy to select 1,541 homologous reference columns from each 50,000-column alignment. A single reader handles FASTA and gzip decompression. Concurrent workers process bounded batches, and one writer emits results in input order. Throughput also depends on reading, decompressing and writing. The region caller accepts duplicate IDs and counts all non-gap symbols, including insertions. The V4 extractor keeps the IDs in memory for uniqueness checks, computes endpoints and occupied core sites from reference columns, then slices the original alignment to preserve internal insertions. Neither command requires pandas.
 
 For the 0.3.6 check, 21 bundled aligned fixture sequences were cycled into a gzip level 1 file with 16,384 distinct record IDs and 50,000 columns per record. On a local machine with 16 available logical CPUs, Python 3.10.13 and NumPy 1.24.3, the median wall times for the installed `partition16s.py --aligned` command in envelope mode were:
 
@@ -329,3 +341,5 @@ python -m build
 The `dev` extra includes pytest ≥8, build ≥1, twine ≥5 and Ruff ≥0.6. Tests cover historical result rows, coordinate projection, V4 selection, length-filter boundaries and mock SINA process handling. The 0.3.6 regressions exercise overlapping projection workers, both coverage modes against the single-record implementation, ordered output on gzip input, invalid symbols, verified resume and live log updates while stdin remains open. End-to-end raw alignment with a real SINA installation and external ARB remains unverified in this environment.
 
 The 0.3.7 checks cover local timestamps and readable units in a 0.3.6 log, terminal updates, plain text in pipes, and verified resume with both log formats. They also check the display with an unknown, correct, or underestimated ASV total. A 12-worker run on the 16,384-record gzip fixture produced a region TSV byte-for-byte identical to the 0.3.6 result.
+
+For 0.3.8, the 12-worker V4 extractor produced both FASTA files and the full QC table byte-for-byte identically to 0.3.7 on the same 16,384-record gzip fixture. Regression checks exercise V4 progress on an open input pipe, ordered output when workers finish out of order, and the persistent failure log.

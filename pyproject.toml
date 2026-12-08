@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "partition16s"
-version = "0.3.7"
+version = "0.3.8"
 description = "Interpretable 16S variable-region assignment by reference-coordinate projection"
 readme = "README.md"
 requires-python = ">=3.10"

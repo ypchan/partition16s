@@ -125,3 +125,7 @@ def test_mixed_symbols_and_sparse_core_match_scalar_counts():
         sum(v4.start <= pos <= v4.end for pos in expected),
     )
     assert projector.region_mapping("." * ref.alignment_length, v4) == (None, None, 0)
+    batch = [("mixed", seq), ("unmapped", "." * ref.alignment_length)]
+    assert list(projector.batch_region_mapping(batch, v4)) == [
+        projector.region_mapping(sequence, v4) for _, sequence in batch
+    ]
