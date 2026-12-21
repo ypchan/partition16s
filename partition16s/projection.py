@@ -190,14 +190,23 @@ class Projector:
         self, records: list[tuple[str, str]], region: Region
     ) -> Iterator[tuple[int | None, int | None, int]]:
         """Yield whole-ASV endpoints and the number of occupied sites in one core."""
+        for mappings in self.batch_region_mappings(records, [region]):
+            yield from mappings
+
+    def batch_region_mappings(
+        self, records: list[tuple[str, str]], regions: list[Region]
+    ) -> Iterator[list[tuple[int | None, int | None, int]]]:
+        """Validate and project once, then count homologous sites for each target."""
         if not records:
             return
         _, mapped, counts, starts, ends = self._map_batch(records)
-        core = np.count_nonzero(mapped[:, region.start - 1 : region.end], axis=1)
-        for count, start, end, occupied in zip(
-            counts.tolist(), starts.tolist(), ends.tolist(), core.tolist()
-        ):
-            yield (start, end, occupied) if count else (None, None, 0)
+        endpoints = [
+            (start, end) if count else (None, None)
+            for count, start, end in zip(counts.tolist(), starts.tolist(), ends.tolist())
+        ]
+        for region in regions:
+            sites = np.count_nonzero(mapped[:, region.start - 1 : region.end], axis=1)
+            yield [(start, end, n) for (start, end), n in zip(endpoints, sites.tolist())]
 
     def batch_rows(self, records: list[tuple[str, str]], threshold: float, mode: str) -> tuple[str, int, int]:
         """Validate and project a batch. Input may contain lowercase bases."""

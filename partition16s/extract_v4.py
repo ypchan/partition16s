@@ -1,4 +1,4 @@
-"""Extract query bases from the V4 core in the original SILVA opt alignment."""
+"""Extract primer-free 16S inserts or the V4 core from SILVA opt alignments."""
 
 import argparse
 import csv
@@ -10,6 +10,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import ExitStack
 from functools import partial
 from io import StringIO
 from pathlib import Path
@@ -21,8 +22,9 @@ from rich_argparse import RawDescriptionRichHelpFormatter
 from . import __version__
 from .fasta import iter_fasta, open_text
 from .output import RunProgress, sha256_file, timestamp
+from .primers import Target, primer_target, resolve_target, target_table
 from .projection import GAPS, Projector
-from .reference import REFERENCE_NAME, Region
+from .reference import REFERENCE_NAME, load_reference
 from .sina import aligned_stream, resolve_sina
 from .workers import ordered_batches
 
@@ -76,21 +78,35 @@ def unique_alignments(handle: TextIO, pending: set[str] | None) -> Iterator[tupl
 
 
 def extract_batch(
-    records: list[tuple[str, str]], *, projector: Projector, region: Region, min_length: int
+    records: list[tuple[str, str]], *, projector: Projector, targets: list[Target], min_length: int
+) -> list[tuple[str, str, str, Counter[str]]]:
+    mappings = projector.batch_region_mappings(records, [t.region for t in targets])
+    return [
+        format_target(records, target, sites, min_length)
+        for target, sites in zip(targets, mappings, strict=True)
+    ]
+
+
+def format_target(
+    records: list[tuple[str, str]],
+    target: Target,
+    mappings: list[tuple[int | None, int | None, int]],
+    min_length: int,
 ) -> tuple[str, str, str, Counter[str]]:
-    columns = projector.reference.columns[region.start - 1 : region.end]
-    start, stop = columns[0] - 1, columns[-1]
+    region = target.region
+    interval = target.interval
+    reference_bp = target.length
+    missing = "no_target" if target.forward else "no_v4"
     spanning, partial_fasta = [], []
     qc = StringIO(newline="")
     table = csv.writer(qc, delimiter="\t", lineterminator="\n")
     counts = Counter()
-    mappings = projector.batch_region_mapping(records, region)
     for (name, sequence), (asv_start, asv_end, occupied) in zip(records, mappings):
-        fragment = sequence[start:stop].upper().translate(DNA)
+        fragment = sequence[interval].upper().translate(DNA)
         if asv_start is None:
             status = "unmapped"
         elif not occupied:
-            status = "no_v4_anchor" if fragment else "no_v4"
+            status = missing + "_anchor" if fragment else missing
         elif asv_start <= region.start and asv_end >= region.end:
             status = "spanning"
         else:
@@ -112,7 +128,7 @@ def extract_batch(
                 asv_start or "NA",
                 asv_end or "NA",
                 occupied,
-                f"{occupied / len(columns):.6f}",
+                f"{occupied / reference_bp:.6f}",
                 len(fragment),
                 len(fragment) - occupied,
                 ambiguous,
@@ -126,52 +142,78 @@ def extract(
     handle: TextIO,
     directory: Path,
     projector: Projector,
-    region: Region,
+    targets: list[Target],
     pending: set[str] | None,
     min_length: int,
     *,
     workers: int = 1,
     progress: RunProgress | None = None,
-) -> Counter[str]:
+) -> tuple[int, Counter[str]]:
     counts = Counter()
-    process = partial(extract_batch, projector=projector, region=region, min_length=min_length)
-    with (
-        (directory / "v4.fasta").open("w") as spanning,
-        (directory / "v4.partial.fasta").open("w") as partial_fasta,
-        (directory / "v4.qc.tsv").open("w", newline="") as qc,
-    ):
-        table = csv.writer(qc, delimiter="\t", lineterminator="\n")
-        table.writerow(FIELDS)
-        for full, fragments, rows, outcomes in ordered_batches(
-            unique_alignments(handle, pending), process, workers
-        ):
-            spanning.write(full)
-            partial_fasta.write(fragments)
-            qc.write(rows)
-            counts.update(outcomes)
+    processed = 0
+    process = partial(extract_batch, projector=projector, targets=targets, min_length=min_length)
+    with ExitStack() as stack:
+        outputs = []
+        for target in targets:
+            stem = target.stem
+            full = stack.enter_context((directory / f"{stem}.fasta").open("w"))
+            partial_out = stack.enter_context((directory / f"{stem}.partial.fasta").open("w"))
+            qc = stack.enter_context((directory / f"{stem}.qc.tsv").open("w", newline=""))
+            table = csv.writer(qc, delimiter="\t", lineterminator="\n")
+            table.writerow(
+                [
+                    f.replace("occupied_v4_sites", "occupied_target_sites") if target.forward else f
+                    for f in FIELDS
+                ]
+            )
+            prefix = stem + "." if len(targets) > 1 else ""
+            outputs.append((full, partial_out, qc, table, prefix))
+        for batch in ordered_batches(unique_alignments(handle, pending), process, workers):
+            for (full, partial_out, qc, _, prefix), (spanning, fragments, rows, outcomes) in zip(
+                outputs, batch, strict=True
+            ):
+                full.write(spanning)
+                partial_out.write(fragments)
+                qc.write(rows)
+                counts.update({prefix + key: count for key, count in outcomes.items()})
+            processed += batch[0][3].total()
             if progress is not None:
-                progress.update(counts.total())
+                progress.update(processed)
         if pending:
-            returned = counts.total()
-            for number, name in enumerate(sorted(pending), 1):
-                table.writerow((name, "not_returned", *("NA",) * (len(FIELDS) - 3), "not_written"))
-                if progress is not None and number % 1024 == 0:
-                    progress.update(returned + number)
-            counts["not_returned"] = len(pending)
+            for name in sorted(pending):
+                for _, _, _, table, prefix in outputs:
+                    table.writerow((name, "not_returned", *("NA",) * (len(FIELDS) - 3), "not_written"))
+                    counts[prefix + "not_returned"] += 1
+                processed += 1
+                if progress is not None and processed % 1024 == 0:
+                    progress.update(processed)
             if progress is not None:
-                progress.update(counts.total())
-        if not counts:
+                progress.update(processed)
+        if not processed:
             raise ValueError("Empty alignment FASTA")
-    return counts
+    return processed, counts
 
 
 def add_extraction_options(parser):
+    parser.add_argument(
+        "--target",
+        action="append",
+        metavar="PAIR",
+        help="Repeat to extract multiple targets in one pass (e.g. v34, v4, v6). extractv4 defaults to core (107 bp)",
+    )
+    parser.add_argument(
+        "--primers",
+        nargs=2,
+        action="append",
+        metavar=("FWD", "REV"),
+        help="Custom IUPAC primer pair, both 5' to 3', without adapters",
+    )
     parser.add_argument(
         "--min-length",
         type=int,
         default=DEFAULT_MIN_LENGTH,
         metavar="BP",
-        help=f"Minimum ungapped V4 fragment length for FASTA output (default {DEFAULT_MIN_LENGTH} bp)",
+        help=f"Minimum ungapped fragment length for FASTA output (default {DEFAULT_MIN_LENGTH} bp)",
     )
     parser.add_argument("--log", type=Path, help="Append live progress to this file (default: <output>.log)")
     parser.add_argument(
@@ -190,18 +232,28 @@ def add_extraction_options(parser):
 
 
 def parse_args(argv):
-    prog = "extract-v4" if Path(sys.argv[0]).name == "extract-v4" else "extractv4"
+    prog = Path(sys.argv[0]).name
+    if prog not in ("extract-v4", "extract16s"):
+        prog = "extractv4"
     parser = argparse.ArgumentParser(
         prog=prog,
         description=__doc__,
         formatter_class=RawDescriptionRichHelpFormatter,
-        epilog="Example: extractv4 --aligned -i community.aligned.fasta.gz -o community.v4 -t 12",
+        epilog=f"Example: {prog} --aligned -i community.aligned.fasta.gz -o inserts --target v34 --target v6",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--list-targets", action="store_true", help="Print preset coordinates and primers as TSV and exit"
+    )
+    if list(argv) == ["--list-targets"]:
+        print(target_table(load_reference()))
+        parser.exit()
     if argv and argv[0] in ("raw", "aligned"):
         modes = parser.add_subparsers(dest="mode", required=True)
         raw = modes.add_parser(
-            "raw", help="Align ASVs with SINA and extract V4", formatter_class=RawDescriptionRichHelpFormatter
+            "raw",
+            help="Align ASVs with SINA and extract inserts",
+            formatter_class=RawDescriptionRichHelpFormatter,
         )
         raw.add_argument("input", type=Path, help="Raw ASV FASTA")
         raw.add_argument("silva_db", type=Path, help="SILVA 138.2 opt ARB file")
@@ -212,7 +264,7 @@ def parse_args(argv):
         raw.set_defaults(aligned=False)
         aligned = modes.add_parser(
             "aligned",
-            help="Extract V4 from an existing SILVA alignment",
+            help="Extract inserts from an existing SILVA alignment",
             formatter_class=RawDescriptionRichHelpFormatter,
         )
         aligned.add_argument("input", type=Path, help="Aligned ASV FASTA")
@@ -226,6 +278,23 @@ def parse_args(argv):
         add_flags(parser)
         add_extraction_options(parser)
     args = parser.parse_args(argv)
+    args.prog = prog
+    if args.list_targets:
+        parser.error("Use --list-targets on its own")
+    if prog == "extract16s" and not args.target and not args.primers:
+        parser.error("Specify --target or --primers. Use --list-targets for presets")
+    ref = load_reference()
+    try:
+        args.targets = [resolve_target(ref, name) for name in (args.target or [])]
+        for i, pair in enumerate(args.primers or [], 1):
+            name = "custom" if len(args.primers) == 1 else f"custom{i}"
+            args.targets.append(primer_target(ref, name, *pair))
+        if not args.targets:
+            args.targets = [resolve_target(ref, "core")]
+    except ValueError as exc:
+        parser.error(str(exc))
+    if len({t.name for t in args.targets}) != len(args.targets):
+        parser.error("Duplicate target (possibly via an alias)")
     if args.min_length < 1:
         parser.error("--min-length must be at least 1 bp")
     if args.threads < 1:
@@ -270,15 +339,14 @@ def add_flags(parser):
     parser.add_argument("--sina", default="sina", help="SINA executable in raw mode")
 
 
-def extract_to_directory(args, stage: Path, progress: RunProgress, workers: int) -> Counter:
+def extract_to_directory(args, stage: Path, progress: RunProgress, workers: int) -> tuple[int, Counter[str]]:
     projector = Projector()
     ref = projector.reference
-    region = next(r for r in ref.regions if r.name == "V4")
     log = stage / "run.log"
+    descriptions = "".join(t.describe() for t in args.targets)
     log.write_text(
-        f"extractv4 {__version__}\nreference={REFERENCE_NAME}\n"
-        f"ecoli={region.start}-{region.end}\nmin_length_bp={args.min_length}\n"
-        f"silva_columns={ref.columns[region.start - 1]}-{ref.columns[region.end - 1]}\n"
+        f"{args.prog} {__version__}\nreference={REFERENCE_NAME}\n"
+        f"min_length_bp={args.min_length}\n{descriptions}"
         f"coordinate_map_sha256={ref.map_sha256}\ninput={args.input.resolve()}\n"
         f"extraction_workers={workers}\nprogress_log={args.log.resolve()}\n"
     )
@@ -300,14 +368,25 @@ def extract_to_directory(args, stage: Path, progress: RunProgress, workers: int)
         stream = aligned_stream(
             str(args.input), str(args.silva_db), executable, args.threads, log, failure_log=args.log
         )
-    progress.begin("extract_v4", "records", total=len(pending) if pending is not None else args.total_records)
+    progress.begin(
+        "extract_targets" if any(t.forward for t in args.targets) else "extract_v4",
+        "records",
+        total=len(pending) if pending is not None else args.total_records,
+    )
     with stream as handle:
-        counts = extract(
-            handle, stage, projector, region, pending, args.min_length, workers=workers, progress=progress
+        processed, counts = extract(
+            handle,
+            stage,
+            projector,
+            args.targets,
+            pending,
+            args.min_length,
+            workers=workers,
+            progress=progress,
         )
     with log.open("a") as info:
         print(" ".join(f"{key}={value}" for key, value in sorted(counts.items())), file=info)
-    return counts
+    return processed, counts
 
 
 def main(argv=None):
@@ -320,7 +399,8 @@ def main(argv=None):
         args.log.parent.mkdir(parents=True, exist_ok=True)
         progress.event(
             "TASK_START",
-            tool="extractv4",
+            tool=args.prog,
+            target=",".join(t.name for t in args.targets),
             start=timestamp(),
             version=__version__,
             aligned=args.aligned,
@@ -332,25 +412,25 @@ def main(argv=None):
             sina_threads=0 if args.aligned else args.threads,
         )
     except OSError as exc:
-        console.print(f"extractv4: {exc}", markup=False)
+        console.print(f"{args.prog}: {exc}", markup=False)
         return 1
     stage = None
     try:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix=f".{args.output.name}.", dir=args.output.parent))
         with progress:
-            counts = extract_to_directory(args, stage, progress, workers)
+            processed, counts = extract_to_directory(args, stage, progress, workers)
         os.rename(stage, args.output)
         stage = None
         elapsed = time.monotonic() - started
         progress.event(
             "TASK_DONE",
-            tool="extractv4",
+            tool=args.prog,
             end=timestamp(),
-            records=counts.total(),
+            records=processed,
             counts=counts,
             elapsed_s=elapsed,
-            records_per_s=counts.total() / elapsed,
+            records_per_s=processed / elapsed,
         )
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError, KeyboardInterrupt) as exc:
         error = str(exc) or type(exc).__name__
@@ -359,9 +439,9 @@ def main(argv=None):
                 diagnostics.seek(max(0, diagnostics.seek(0, os.SEEK_END) - 4096))
                 error += "\n" + diagnostics.read().decode(errors="replace").rstrip()
         try:
-            progress.event("TASK_FAIL", tool="extractv4", end=timestamp(), error=error)
+            progress.event("TASK_FAIL", tool=args.prog, end=timestamp(), error=error)
         except OSError:
-            console.print(f"extractv4: {error}", markup=False)
+            console.print(f"{args.prog}: {error}", markup=False)
         return 130 if isinstance(exc, KeyboardInterrupt) else 1
     finally:
         if stage and stage.exists():

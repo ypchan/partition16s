@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "partition16s"
-version = "0.3.8"
+version = "0.4.1"
 description = "Interpretable 16S variable-region assignment by reference-coordinate projection"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,6 +16,7 @@ dev = ["pytest>=8", "build>=1", "twine>=5", "ruff>=0.6"]
 
 [project.scripts]
 extractv4 = "partition16s_entry:extract_v4"
+extract16s = "partition16s_entry:extract_v4"
 extract-v4 = "partition16s_entry:extract_v4"
 partition16s = "partition16s_entry:main"
 "partition16s.py" = "partition16s_entry:main"

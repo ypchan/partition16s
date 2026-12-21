@@ -1,23 +1,28 @@
 # partition16s
 
-Assign 16S rRNA fragments to V1–V9 cores using *E. coli* J01859.1 coordinates, or extract the V4 core from each ASV (amplicon sequence variant). Version **0.3.8** includes both commands.
+Assign 16S rRNA fragments to V1–V9 cores using *E. coli* J01859.1 coordinates, or extract the V4 core or primer-defined inserts from each ASV (amplicon sequence variant). Version **0.4.1** supports multiple targets per pass.
 
 | Command | Purpose | What `-o` names |
 | --- | --- | --- |
 | `partition16s` | Determine which cores each sequence covers | A TSV file, optionally gzip-compressed |
-| `extractv4` | Extract the ASV bases in the V4 core | A **new directory** containing two FASTA files, a QC table and a log |
+| `extract16s` | Extract one or more primer-free inserts | A **new directory** containing two FASTAs and a QC table per target plus one log |
+| `extractv4` | Same extractor with the V4 core as default | A **new directory** containing two FASTA files, a QC table and a log |
 
-Both accept raw FASTA with `-r` or an existing SILVA alignment with `--aligned`. You can run either command directly on the FASTA, including when extracting V4 without first running the region caller.
+All three commands accept raw FASTA with `-r` or an existing SILVA alignment with `--aligned`. Both extractors run independently of the region caller.
 
 [Installation](#installation) · [Quick start](#quick-start) · [Raw FASTA and SINA](#raw-fasta-and-sina) · [Input format](#input-format) · [Command options](#command-options) · [Region TSV](#region-assignment-output) · [V4 outputs](#v4-extraction-output) · [Troubleshooting](#troubleshooting)
 
 ## Installation
+
+Multi-target extraction requires 0.4.1 or later.
 
 To install or upgrade directly from GitHub, activate your Python 3.10+ environment and run the following commands. This method requires Git and network access.
 
 ```bash
 python -m pip install --upgrade "git+https://github.com/ypchan/partition16s.git@main"
 partition16s.py --version
+extract16s --version
+extract16s --list-targets
 ```
 
 For a reproducible installation, replace `main` with the full Git commit SHA. If the cluster cannot complete a Git clone, pip also accepts the source archive at `https://codeload.github.com/ypchan/partition16s/zip/<commit-sha>`.
@@ -42,10 +47,11 @@ source .venv/bin/activate
 python -m pip install .
 partition16s --version
 extractv4 --version
+extract16s --version
 python -m pip check
 ```
 
-Both version commands for this checkout should report `0.3.8`. If you already use a Python ≥3.10 Conda environment, run the pip installation inside that environment.
+All version commands for this checkout should report `0.4.1`. If you already use a Python ≥3.10 Conda environment, run the pip installation inside that environment.
 
 ### Install a distribution or work offline
 
@@ -53,10 +59,10 @@ If you have a local wheel or source distribution, install it in the active envir
 
 ```bash
 # Prebuilt wheel
-python -m pip install ./dist/partition16s-0.3.8-py3-none-any.whl
+python -m pip install ./dist/partition16s-0.4.1-py3-none-any.whl
 
 # Alternatively, build from the source distribution
-python -m pip install ./dist/partition16s-0.3.8.tar.gz
+python -m pip install ./dist/partition16s-0.4.1.tar.gz
 ```
 
 The wheel contains the executable modules and reference tables. The checkout and source tarball also contain the example FASTA files under `tests/fixtures/`. Run the examples from the checkout or extracted source directory. If your distribution files include a checksum manifest, verify them with `(cd dist && sha256sum -c SHA256SUMS)`.
@@ -65,10 +71,10 @@ For a machine without network access, prepare the wheel and its runtime dependen
 
 ```bash
 # Connected machine, from the checkout
-python -m pip download --only-binary=:all: --dest wheelhouse ./dist/partition16s-0.3.8-py3-none-any.whl
+python -m pip download --only-binary=:all: --dest wheelhouse ./dist/partition16s-0.4.1-py3-none-any.whl
 
 # Offline machine, inside the target Python environment
-python -m pip install --no-index --find-links wheelhouse partition16s==0.3.8
+python -m pip install --no-index --find-links wheelhouse partition16s==0.4.1
 ```
 
 ## Quick start
@@ -168,11 +174,14 @@ Use flags for scripts. The installed names `partition16s`, `partition16s.py` and
 | `--total-records N` | Both | Supply a known ASV count for percentages and ETA on prealigned input. The caller also accepts this display hint when viewing structured logs. |
 | `--resume` | Caller | Reuse a fully verified previous output. Requires file input and file output. |
 | `--force` | Caller | Replace an existing file after successfully completing the new result. |
+| `--list-targets` | Extractor | Print TSV with preset names, coordinates, lengths and primer sequences. Use alone. |
+| `--target PAIR` | Extractor | Preset alias or primer pair, case-insensitive. Repeat for multiple targets. Only `extractv4` and its aliases default to `core`. |
+| `--primers FWD REV` | Extractor | Repeatable custom pair. Supply both gene-specific sequences in 5′ to 3′ orientation. |
 | `--min-length BP` | Extractor | Positive integer, default 50. Applies to both output FASTA files after gap removal. A fragment exactly at the cutoff passes. |
 | `-h`, `--help`, `--version` | Both | Show CLI help or installed version |
 | `--help_input`, `--help_default`, `--reference-info` | Caller | Show detailed input rules, parameter defaults or JSON with the reference name, dimensions and checksums |
 
-The extractor also accepts `extractv4 raw INPUT ARB OUTDIR [THREADS]` and `extractv4 aligned INPUT OUTDIR [-t N]`. Both accept `--min-length BP` and the logging options. Use a fresh directory for each extraction.
+The extractor also accepts `extractv4 raw INPUT ARB OUTDIR [THREADS]` and `extractv4 aligned INPUT OUTDIR [-t N]`. Both accept `--target`, `--min-length BP` and the logging options. Use a fresh directory for each extraction.
 
 ## Region assignment output
 
@@ -247,7 +256,65 @@ tail -F community.v4.log
 
 The live log appears beside the requested directory as soon as extraction starts. It reports the number of ASVs processed into QC, the rate and elapsed time every 30 seconds. If the aligned ASV count is known, `--total-records N` adds a percentage and ETA without a counting pass. The complete directory appears after success, with spanning fragments in `community.v4/v4.fasta`. A failed run leaves its diagnostic in the live log.
 
-The target is the **V4 core**, J01859.1 positions **576–682** (107 reference sites) within the wider 515F/806R amplicon. These positions map to SILVA alignment columns **15,646–21,776**, inclusive. The extractor takes `aligned_seq[15645:21776]`, removes gaps and converts U to T. Query insertions between the boundary columns are retained. Missing bases are never filled. The observed fraction uses 107 as its denominator, while the length filter counts all extracted bases, including insertions and IUPAC ambiguity symbols.
+### Extract one or more primer-defined inserts
+
+```bash
+extract16s --list-targets
+extract16s --aligned -i community.aligned.fasta.gz -o inserts -t 12 \
+  --target v34 --target v4 --target v6
+
+# Custom oligos, without adapters or barcodes
+extract16s --aligned -i community.aligned.fasta.gz -o custom-insert \
+  --primers GTGYCAGCMGCCGCGGTAA GGACTACNVGGGTWTCTAAT
+```
+
+`extract16s` requires at least one target or custom pair. `extractv4` accepts the same settings and keeps the original 107 bp core when no target is supplied. `--target v4` explicitly selects 515F/806R. The command reads the alignment once and projects each batch once. Progress counts input ASVs. Each requested target has its own outputs and contributes one QC row per ASV. Disk requirements increase with each target.
+
+Use `--list-targets` to check oligos, since a region name can refer to several protocols. Aliases are software presets. The exact 5′ to 3′ sequences define the boundaries. `341F/785R` and `967F/1064R` select the same reference intervals as the listed 341F/805R and 967F/1046R variants, respectively. Custom forward and reverse oligos must each match J01859.1 exactly once using IUPAC ambiguity codes, on the forward and reverse-complement strands respectively. Zero hits, ambiguous placement, reversed order or overlapping primers stop extraction before reading input. Each ASV is sliced at the resulting alignment columns regardless of whether its own primers are present. This is coordinate extraction and does not predict PCR success.
+
+Primer sources include the [EMP protocols](https://earthmicrobiome.org/protocols-and-standards/16s/), [V3–V4 and V1–V3 sequences](https://methods-in-microbiomics.readthedocs.io/en/latest/taxonomic_profiling/16S.html), [short V6 pair](https://pmc.ncbi.nlm.nih.gov/articles/PMC3246231/), [V1–V2 and V5–V7 examples](https://www.starseq.com/life-science/next-generation-sequencing/microbiome-analysis/) and [1492R variant](https://journals.asm.org/doi/reader/tables/10.1128/spectrum.01673-25). The program calculates all coordinates from the bundled reference.
+
+### Check the input and extract the 515F/806R insert
+
+Use the original 50,000-column SINA output. Check the first record of each candidate, including wrapped FASTA lines. A width of 50,000 is necessary. Confirm SILVA 138.2 opt provenance separately.
+
+```bash
+python - <<'PY'
+from pathlib import Path
+from partition16s.fasta import iter_fasta, open_text
+for file in ("community.fasta.gz", "community.aligned.fasta.gz"):
+    if Path(file).is_file():
+        with open_text(file) as handle:
+            name, seq = next(iter_fasta(handle))
+            print(file, name, len(seq))
+PY
+
+extractv4 --aligned --target 515f-806r -i community.aligned.fasta.gz -o community.v4.515f-806r -t 12
+```
+
+| Alias | Target | J01859.1 positions | SILVA columns (inclusive) | Reference bp |
+| --- | --- | --- | --- | ---: |
+| `core` | `core` | 576–682 | 15646–21776 | 107 |
+| `v12` | `27f-338r` | 28–336 | 1043–6333 | 309 |
+| `v13` | `27f-534r` | 28–516 | 1043–13126 | 489 |
+| `v19` | `27f-1492r` | 28–1490 | 1043–43159 | 1463 |
+| `v3` | `341f-534r` | 357–516 | 6427–13126 | 160 |
+| `v34` | `341f-805r` | 357–783 | 6427–23442 | 427 |
+| `v34-806r` | `341f-806r` | 357–785 | 6427–23445 | 429 |
+| `v4` | `515f-806r` | 533–785 | 13862–23445 | 253 |
+| `v45` | `515f-926r` | 533–905 | 13862–27655 | 373 |
+| `v57` | `799f-1193r` | 799–1175 | 25291–37694 | 377 |
+| `v6` | `967f-1046r` | 985–1044 | 31188–33284 | 60 |
+
+On the packaged J01859.1 sequence, 515F binds at 514–532 and 806R at 786–805. The insert is the open interval between SILVA columns 13,861 and 23,446, using `aligned_seq[13861:23445]`. Site 785 maps to column 23,444. Column 23,445 can contain a query insertion immediately before the reverse primer. The extractor projects reference boundaries without requiring primer matches on each ASV, so primer-trimmed inputs are supported. Region calling still uses the original V1–V9 cores.
+
+Both modes remove gaps, convert U to T and retain insertions within the selected slice. Missing bases are never filled. The default minimum length is 50 bp. Spanning reads can vary in length. Inspect their length distribution before choosing any tighter filter.
+
+```bash
+awk -F '\t' '$2=="spanning" && $10=="written" {n[$7]++} END {for (bp in n) print bp, n[bp]}' community.v4.515f-806r/515f-806r.qc.tsv | sort -n
+```
+
+The following file and QC names describe the default V4 core. For a primer pair replace the `v4` filename prefix with the lowercase pair name, e.g. `341f-805r.fasta`, `341f-805r.partial.fasta` and `341f-805r.qc.tsv`. A single custom pair uses `custom`, multiple custom pairs use `custom1`, `custom2`, etc. Primer targets use `occupied_target_sites`, `no_target` and `no_target_anchor` in place of `occupied_v4_sites`, `no_v4` and `no_v4_anchor`. Each fraction uses the corresponding reference length. The shared minimum length applies to all targets. Consider `--min-length 1` for very short inserts or to retain all anchored fragments for later QC.
 
 | File in the output directory | Contents |
 | --- | --- |
@@ -261,8 +328,8 @@ The target is the **V4 core**, J01859.1 positions **576–682** (107 reference s
 | `asv_id` | Original unique ID, also used as the FASTA header |
 | `status` | Mapping classification, independent of the FASTA length filter |
 | `asv_ecoli_start`, `asv_ecoli_end` | First and last occupied J01859.1 positions across the **whole ASV**, or `NA` when unmapped |
-| `occupied_v4_sites` | Count of non-gap query bases at the 107 homologous V4 sites |
-| `observed_fraction` | `occupied_v4_sites / 107`, reported to six decimals |
+| `occupied_v4_sites` | Count of non-gap query bases at the selected homologous V4 sites |
+| `observed_fraction` | `occupied_v4_sites / reference_sites` (107 for the core), reported to six decimals |
 | `fragment_bp` | Length of the extracted sequence after gap removal |
 | `internal_inserted_bp` | `fragment_bp - occupied_v4_sites` |
 | `ambiguous_bp` | Extracted symbols outside A/C/G/T after U-to-T conversion. An ambiguity at a homologous site still counts as occupied. |
@@ -302,7 +369,7 @@ Identical V4 fragments from different ASVs retain their individual IDs. For abun
 
 ## Performance on prealigned FASTA
 
-Both commands stream records and use NumPy to select 1,541 homologous reference columns from each 50,000-column alignment. A single reader handles FASTA and gzip decompression. Concurrent workers process bounded batches, and one writer emits results in input order. Throughput also depends on reading, decompressing and writing. The region caller accepts duplicate IDs and counts all non-gap symbols, including insertions. The V4 extractor keeps the IDs in memory for uniqueness checks, computes endpoints and occupied core sites from reference columns, then slices the original alignment to preserve internal insertions. Neither command requires pandas.
+Both commands stream records and use NumPy to select 1,541 homologous reference columns from each 50,000-column alignment. A single reader handles FASTA and gzip decompression. Concurrent workers process bounded batches, and one writer emits results in input order. Throughput also depends on reading, decompressing and writing. The region caller accepts duplicate IDs and counts all non-gap symbols, including insertions. The V4 extractor keeps the IDs in memory for uniqueness checks, computes endpoints and occupied target sites from reference columns, then slices the original alignment to preserve internal insertions. Neither command requires pandas.
 
 For the 0.3.6 check, 21 bundled aligned fixture sequences were cycled into a gzip level 1 file with 16,384 distinct record IDs and 50,000 columns per record. On a local machine with 16 available logical CPUs, Python 3.10.13 and NumPy 1.24.3, the median wall times for the installed `partition16s.py --aligned` command in envelope mode were:
 
@@ -343,3 +410,5 @@ The `dev` extra includes pytest ≥8, build ≥1, twine ≥5 and Ruff ≥0.6. Te
 The 0.3.7 checks cover local timestamps and readable units in a 0.3.6 log, terminal updates, plain text in pipes, and verified resume with both log formats. They also check the display with an unknown, correct, or underestimated ASV total. A 12-worker run on the 16,384-record gzip fixture produced a region TSV byte-for-byte identical to the 0.3.6 result.
 
 For 0.3.8, the 12-worker V4 extractor produced both FASTA files and the full QC table byte-for-byte identically to 0.3.7 on the same 16,384-record gzip fixture. Regression checks exercise V4 progress on an open input pipe, ordered output when workers finish out of order, and the persistent failure log.
+
+For 0.4.1, regression tests compare all ten presets and a custom pair to independent J01859.1 slices in one batch projection. They also compare the primer-free fragment to J01859.1 positions 533–785, check a core-only fragment as partial, exclude both primer edges, and preserve a terminal insertion (254 bp) and a single-site deletion (252 bp). These are fixture checks. The full community alignment has not been tested here.

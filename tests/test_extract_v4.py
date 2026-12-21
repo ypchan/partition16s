@@ -18,8 +18,8 @@ from partition16s.workers import BATCH_SIZE
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def rows(directory):
-    with (directory / "v4.qc.tsv").open() as handle:
+def rows(directory, stem="v4"):
+    with (directory / f"{stem}.qc.tsv").open() as handle:
         return {row["asv_id"]: row for row in csv.DictReader(handle, delimiter="\t")}
 
 
@@ -47,6 +47,49 @@ def test_known_reference_and_boundary(tmp_path):
     assert len(qc) == 11
     assert qc["V4_half_576_629"]["occupied_v4_sites"] == "54"
     assert qc["between_V3_V4_498_575"]["status"] == "no_v4"
+
+
+def test_primer_insert_reference_and_core_only(tmp_path):
+    source = tmp_path / "aligned.fa.gz"
+    out = tmp_path / "insert"
+    with gzip.open(source, "wt") as handle:
+        for file in ("J01859.1.silva_align.fasta", "vregion_boundary_test.silva_align.fasta"):
+            handle.write((FIXTURES / file).read_text().rstrip() + "\n")
+    assert main(["--aligned", "-i", str(source), "-o", str(out), "--target", "515F-806R", "-t", "2"]) == 0
+    ref = records(FIXTURES / "J01859.1.fasta")["J01859.1"].replace("U", "T")
+    assert records(out / "515f-806r.fasta")["J01859.1"] == ref[532:785]
+    qc = rows(out, "515f-806r")
+    assert qc["J01859.1"]["fragment_bp"] == "253"
+    assert qc["J01859.1"]["observed_fraction"] == "1.000000"
+    assert qc["V4_full_576_682"]["status"] == "partial"
+    assert qc["V4_full_576_682"]["observed_fraction"] == f"{107 / 253:.6f}"
+    assert records(out / "515f-806r.partial.fasta")["V4_full_576_682"] == ref[575:682]
+    log = (out / "run.log").read_text()
+    for field in ("target=515f-806r", "reference_bp=253", "ecoli=533-785", "silva_columns=13862-23445"):
+        assert field in log
+
+
+def test_primer_insert_excludes_primers_and_keeps_terminal_insertion(tmp_path):
+    source = tmp_path / "aligned.fa"
+    out = tmp_path / "insert"
+    seq = list(records(FIXTURES / "J01859.1.silva_align.fasta")["J01859.1"])
+    seq[13860] = seq[23445] = "N"
+    seq[23444] = "u"
+    deleted = seq.copy()
+    deleted[load_reference().columns[600 - 1] - 1] = "~"
+    deleted[23444] = "."
+    source.write_text(f">insert\n{''.join(seq)}\n>deletion\n{''.join(deleted)}\n")
+    assert main(["aligned", str(source), str(out), "--target", "515f-806r"]) == 0
+    ref = records(FIXTURES / "J01859.1.fasta")["J01859.1"].replace("U", "T")
+    assert records(out / "515f-806r.fasta") == {
+        "insert": ref[532:785] + "T",
+        "deletion": ref[532:599] + ref[600:785],
+    }
+    qc = rows(out, "515f-806r")
+    assert qc["insert"]["internal_inserted_bp"] == "1"
+    assert qc["insert"]["occupied_target_sites"] == "253"
+    assert qc["deletion"]["fragment_bp"] == "252"
+    assert qc["deletion"]["observed_fraction"] == f"{252 / 253:.6f}"
 
 
 def test_column_slice_keeps_only_internal_insertions(tmp_path):
@@ -256,3 +299,73 @@ def test_installed_extractor(name):
         pytest.skip("Run this check after installation")
     result = subprocess.run([str(command), "--version"], check=True, capture_output=True, text=True)
     assert result.stdout.strip() == f"{name} {__version__}"
+
+
+def test_multiple_targets_one_projection(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "inserts"
+    source = FIXTURES / "J01859.1.silva_align.fasta"
+    expected = {
+        "27f-338r": (28, 336),
+        "27f-1492r": (28, 1490),
+        "799f-1193r": (799, 1175),
+        "27f-534r": (28, 516),
+        "341f-534r": (357, 516),
+        "341f-805r": (357, 783),
+        "341f-806r": (357, 785),
+        "515f-806r": (533, 785),
+        "515f-926r": (533, 905),
+        "967f-1046r": (985, 1044),
+        "custom": (533, 785),
+    }
+    calls = []
+    original = extract_v4.Projector._map_batch
+
+    def project_once(self, batch):
+        calls.append(len(batch))
+        return original(self, batch)
+
+    monkeypatch.setattr(extract_v4.Projector, "_map_batch", project_once)
+    monkeypatch.setattr(sys, "argv", ["extract16s"])
+    args = ["--aligned", "-i", str(source), "-o", str(out), "-t", "2"]
+    for name in ("v12", "v19", "v57", "V1-V3", "v3", "V34", "341F/806R", "v4", "V4-V5", "v6"):
+        args.extend(["--target", name])
+    args.extend(["--primers", "gtgycagcmgccgcggtaa", "GGACTACNVGGGTWTCTAAT"])
+    assert main(args) == 0
+    assert calls == [1]
+    assert "1 ASVs" in capsys.readouterr().err
+    ref = records(FIXTURES / "J01859.1.fasta")["J01859.1"].replace("U", "T")
+    for pair, (first, last) in expected.items():
+        assert records(out / f"{pair}.fasta") == {"J01859.1": ref[first - 1 : last]}
+        qc = rows(out, pair)["J01859.1"]
+        assert qc["occupied_target_sites"] == str(last - first + 1)
+        assert qc["observed_fraction"] == "1.000000"
+        assert qc["status"] == "spanning"
+
+
+def test_list_targets(capsys):
+    with pytest.raises(SystemExit) as stopped:
+        main(["--list-targets"])
+    assert stopped.value.code == 0
+    table = capsys.readouterr().out
+    assert "v6\t967f-1046r\t985\t1044\t60\t31188\t33284" in table
+    assert "v34\t341f-805r\t357\t783\t427\t6427\t23442" in table
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [],
+        ["--target", "unknown"],
+        ["--target", "v4", "--target", "515F-806R"],
+        ["--primers", "N", "GGACTACNVGGGTWTCTAAT"],
+        ["--primers", "AAAAAAA!", "GGACTACNVGGGTWTCTAAT"],
+        ["--primers", "AAAAAAAAAAAAAAAA", "GGACTACNVGGGTWTCTAAT"],
+        ["--primers", "CAACGCGAAGAACCTTACC", "GGACTACNVGGGTWTCTAAT"],
+    ],
+)
+def test_invalid_targets_fail_before_opening_input(tmp_path, monkeypatch, extra):
+    monkeypatch.setattr(sys, "argv", ["extract16s"])
+    with pytest.raises(SystemExit) as stopped:
+        main(["--aligned", "-i", "missing", "-o", str(tmp_path / "out"), *extra])
+    assert stopped.value.code == 2
+    assert not list(tmp_path.iterdir())

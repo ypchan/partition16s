@@ -18,6 +18,7 @@ STAGES = {
     "hash_output": "Hash output",
     "project": "Assign regions",
     "extract_v4": "Extract V4",
+    "extract_targets": "Extract inserts",
     "validate_raw": "Check raw FASTA",
     "check_sina": "Check SINA",
     "hash_sina": "Hash SINA",
@@ -52,7 +53,9 @@ def _progress_detail(record: dict, phase: str) -> str:
     total = record.get("total_" + unit)
     elapsed = record["elapsed_s"]
     stage = record["stage"]
-    action = {"project": " written", "extract_v4": " processed"}.get(stage, "")
+    action = {"project": " written", "extract_v4": " processed", "extract_targets": " processed"}.get(
+        stage, ""
+    )
     if phase == "start":
         if unit == "bytes":
             return f"{Path(record['path']).name} ({byte_size(total)})"
@@ -108,8 +111,10 @@ def format_event(record: dict) -> str:
     tool = record.get("tool", "partition16s")
     if event == "TASK_START":
         workers = record["projection_workers"]
-        if tool == "extractv4":
+        if tool in ("extractv4", "extract-v4", "extract16s"):
             settings = [f"minimum {record['min_length']} bp", f"{workers} extraction worker"]
+            if "target" in record:
+                settings.insert(0, record["target"])
         else:
             settings = [record["coverage_mode"], f"{workers} projection worker"]
         if workers != 1:
@@ -133,7 +138,7 @@ def format_event(record: dict) -> str:
         name = "Completed"
         outcomes = (
             " ".join(f"{key}={count}" for key, count in sorted(record["counts"].items()))
-            if tool == "extractv4"
+            if tool in ("extractv4", "extract-v4", "extract16s")
             else f"{record['unmapped']:,} unmapped"
         )
         detail = f"{record['records']:,} ASVs  |  {outcomes}  |  elapsed {duration(record['elapsed_s'])}"

@@ -30,6 +30,7 @@ class Reference:
     map_sha256: str
     regions_sha256: str
     alignment_length: int = ALIGNMENT_LENGTH
+    sequence: str = ""
 
 
 @lru_cache(maxsize=1)
@@ -58,4 +59,5 @@ def load_reference() -> Reference:
         raise ValueError("Invalid region coordinates")
     if any(a.end >= b.start for a, b in zip(regions, regions[1:])):
         raise ValueError("Region cores must not overlap")
-    return Reference(columns, regions, digest, hashlib.sha256(region_bytes).hexdigest())
+    sequence = "".join(r["base"] for r in rows).replace("U", "T")
+    return Reference(columns, regions, digest, hashlib.sha256(region_bytes).hexdigest(), sequence=sequence)
