@@ -318,13 +318,13 @@ def test_multiple_targets_one_projection(tmp_path, monkeypatch, capsys):
         "custom": (533, 785),
     }
     calls = []
-    original = extract_v4.Projector._map_batch
+    original = extract_v4.Projector.map_batch
 
     def project_once(self, batch):
         calls.append(len(batch))
         return original(self, batch)
 
-    monkeypatch.setattr(extract_v4.Projector, "_map_batch", project_once)
+    monkeypatch.setattr(extract_v4.Projector, "map_batch", project_once)
     monkeypatch.setattr(sys, "argv", ["extract16s"])
     args = ["--aligned", "-i", str(source), "-o", str(out), "-t", "2"]
     for name in ("v12", "v19", "v57", "V1-V3", "v3", "V34", "341F/806R", "v4", "V4-V5", "v6"):

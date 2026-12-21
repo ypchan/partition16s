@@ -56,7 +56,16 @@ def aligned_stream(
             yield process.stdout
             code = process.wait()
             if code:
-                raise RuntimeError(f"SINA failed with exit code {code}; see {failure_log or log}")
+                raise RuntimeError(f"SINA failed with exit code {code}. See {failure_log or log}")
+        except Exception as exc:
+            # A staged run.log is removed on failure. Preserve the diagnostic tail.
+            if failure_log and failure_log != log:
+                with log.open("rb") as handle:
+                    handle.seek(max(0, handle.seek(0, 2) - 4096))
+                    detail = handle.read().decode(errors="replace").strip()
+                if detail:
+                    raise RuntimeError(f"{exc}\n{detail}") from exc
+            raise
         finally:
             if process.stdout:
                 process.stdout.close()

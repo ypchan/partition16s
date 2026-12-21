@@ -198,3 +198,15 @@ def validated_resume(output: Path, log: Path, identity: dict, progress: RunProgr
     if progress is not None:
         progress.update(count)
     return count == expected
+
+
+@contextmanager
+def atomic_directory(target: Path):
+    """Publish all output files together only after input and writers have closed."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=target.parent) as temporary:
+        stage = Path(temporary)
+        yield stage
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"Output appeared during processing: {target}")
+        stage.rename(target)

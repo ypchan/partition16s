@@ -19,6 +19,7 @@ STAGES = {
     "project": "Assign regions",
     "extract_v4": "Extract V4",
     "extract_targets": "Extract inserts",
+    "combined": "Assign & extract",
     "validate_raw": "Check raw FASTA",
     "check_sina": "Check SINA",
     "hash_sina": "Hash SINA",
@@ -53,9 +54,12 @@ def _progress_detail(record: dict, phase: str) -> str:
     total = record.get("total_" + unit)
     elapsed = record["elapsed_s"]
     stage = record["stage"]
-    action = {"project": " written", "extract_v4": " processed", "extract_targets": " processed"}.get(
-        stage, ""
-    )
+    action = {
+        "project": " written",
+        "extract_v4": " processed",
+        "extract_targets": " processed",
+        "combined": " processed",
+    }.get(stage, "")
     if phase == "start":
         if unit == "bytes":
             return f"{Path(record['path']).name} ({byte_size(total)})"
@@ -111,10 +115,12 @@ def format_event(record: dict) -> str:
     tool = record.get("tool", "partition16s")
     if event == "TASK_START":
         workers = record["projection_workers"]
-        if tool in ("extractv4", "extract-v4", "extract16s"):
+        if record.get("target") or tool in ("extractv4", "extract-v4", "extract16s"):
             settings = [f"minimum {record['min_length']} bp", f"{workers} extraction worker"]
-            if "target" in record:
+            if record.get("target") and not record.get("target_info"):
                 settings.insert(0, record["target"])
+            if record.get("extract_only") is False:
+                settings.insert(0, f"regions ({record['coverage_mode']}, >={record['threshold']:.1%})")
         else:
             settings = [record["coverage_mode"], f"{workers} projection worker"]
         if workers != 1:
@@ -128,6 +134,11 @@ def format_event(record: dict) -> str:
             f"  Input   {record['input']}",
             f"  Output  {record['output']}",
         ]
+        if "target_info" in record:
+            for t in record["target_info"]:
+                lines.append(
+                    f"  Target  {t['name']}  |  {t['bp']} bp  |  J01859.1 {t['ecoli']}  |  SILVA {t['silva']}"
+                )
         if "log" in record:
             lines.append(f"  Log     {record['log']}")
         return "\n".join(lines)
@@ -136,21 +147,28 @@ def format_event(record: dict) -> str:
         detail = _progress_detail(record, progress_phase(record))
     elif event == "TASK_DONE":
         name = "Completed"
-        outcomes = (
-            " ".join(f"{key}={count}" for key, count in sorted(record["counts"].items()))
-            if tool in ("extractv4", "extract-v4", "extract16s")
-            else f"{record['unmapped']:,} unmapped"
-        )
+        counts = record.get("counts", {})
+        by_target = counts and all(isinstance(value, dict) for value in counts.values())
+        outcomes = f"{record.get('unmapped', 0):,} unmapped"
+        if counts and not by_target:  # Legacy extraction logs contained flat counts.
+            outcomes = " ".join(f"{key}={count}" for key, count in sorted(counts.items()))
         detail = f"{record['records']:,} ASVs  |  {outcomes}  |  elapsed {duration(record['elapsed_s'])}"
         if "records_per_s" in record:
             detail += f"  |  {record['records_per_s']:,.0f} ASVs/s overall"
+        expected = record.get("expected_records")
+        if expected and record["records"] != expected:
+            detail += f"\n  Warning: expected {expected:,} ASVs from the display hint, processed {record['records']:,}"
+        if by_target:
+            for target, results in sorted(counts.items()):
+                summary = "  ".join(f"{key}={value:,}" for key, value in sorted(results.items()))
+                detail += f"\n  {target:<23} {summary}"
     elif event == "TASK_SKIP":
         name, detail = "Verified", "Existing result matches (skipped)"
     elif event == "TASK_FAIL":
         name = "Failed"
         detail = record.get("error") or record["error_type"]
         if "records" in record:
-            detail += f"  |  {record['records']:,} ASVs written"
+            detail += f"  |  {record['records']:,} ASVs processed"
     else:
         raise ValueError(f"Unknown log event {event}")
     return f"{local:%H:%M:%S}  {name:<16}  {detail}"
@@ -216,7 +234,7 @@ def format_log_stream(source: TextIO, console: Console, total_records: int | Non
                         continue
                     if (
                         total_records
-                        and record.get("stage") == "project"
+                        and record.get("stage") in ("project", "extract_targets", "extract_v4", "combined")
                         and record.get("total_records") is None
                     ):
                         record["total_records"] = total_records

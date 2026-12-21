@@ -11,35 +11,45 @@ OLIGOS = {
     "341f": "CCTACGGGNGGCWGCAG",
     "515f": "GTGYCAGCMGCCGCGGTAA",
     "799f": "AACMGGATTAGATACCCKG",
-    "338r": "TGCTGCCTCCCGTAGGAGT",
-    "1193r": "ACGTCATCCCCACCTTCC",
-    "1492r": "RGYTACCTTGTTACGACTT",
     "967f": "CAACGCGAAGAACCTTACC",
+    "338r": "TGCTGCCTCCCGTAGGAGT",
     "534r": "ATTACCGCGGCTGCTGG",
     "805r": "GACTACHVGGGTATCTAATCC",
     "806r": "GGACTACNVGGGTWTCTAAT",
     "926r": "CCGYCAATTYMTTTRAGTTT",
     "1046r": "CGACAGCCATGCANCACCT",
+    "1193r": "ACGTCATCCCCACCTTCC",
+    "1492r": "RGYTACCTTGTTACGACTT",
 }
 PRESETS = {
     "v12": "27f-338r",
-    "v19": "27f-1492r",
-    "v57": "799f-1193r",
     "v13": "27f-534r",
+    "v19": "27f-1492r",
     "v3": "341f-534r",
     "v34": "341f-805r",
     "v34-806r": "341f-806r",
     "v4": "515f-806r",
     "v45": "515f-926r",
+    "v57": "799f-1193r",
     "v6": "967f-1046r",
 }
-IUPAC = dict(
-    zip(
-        "ACGTRYMKSWBDHVN",
-        ("A", "C", "G", "T", "AG", "CT", "AC", "GT", "CG", "AT", "CGT", "AGT", "ACT", "ACG", "ACGT"),
-        strict=True,
-    )
-)
+IUPAC = {
+    "A": "A",
+    "C": "C",
+    "G": "G",
+    "T": "T",
+    "R": "AG",
+    "Y": "CT",
+    "M": "AC",
+    "K": "GT",
+    "S": "CG",
+    "W": "AT",
+    "B": "CGT",
+    "D": "AGT",
+    "H": "ACT",
+    "V": "ACG",
+    "N": "ACGT",
+}
 COMPLEMENT = str.maketrans("ACGT", "TGCA")
 
 
@@ -120,7 +130,7 @@ def resolve_target(ref: Reference, name: str) -> Target:
 
 def target_table(ref: Reference) -> str:
     rows = ["alias\ttarget\tecoli_start\tecoli_end\treference_bp\tsilva_start\tsilva_end\tforward\treverse"]
-    for alias in ("core", *sorted(PRESETS, key=lambda a: (a[1], len(a), a))):
+    for alias in ("core", *PRESETS):
         t = resolve_target(ref, alias)
         rows.append(
             f"{alias}\t{t.name}\t{t.region.start}\t{t.region.end}\t{t.length}\t{t.interval.start + 1}\t{t.interval.stop}\t{t.forward or '-'}\t{t.reverse or '-'}"

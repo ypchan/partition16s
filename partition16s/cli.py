@@ -1,4 +1,4 @@
-"""CLI orchestration with strict input checks and log-based whole-file resume."""
+"""One command for region assignment, coordinate extraction or both."""
 
 import argparse
 import json
@@ -6,20 +6,17 @@ import math
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 from rich.console import Console
 from rich_argparse import RawDescriptionRichHelpFormatter
 
 from . import __version__
-from .fasta import iter_fasta, open_text
-from .output import RunProgress, atomic_output, sha256_file, timestamp, validated_resume
-from .projection import FIELDS, Projector
+from .extract_v4 import DEFAULT_MIN_LENGTH
+from .pipeline import run
+from .primers import primer_target, resolve_target, target_table
 from .reference import REFERENCE_NAME, load_reference
 from .reporting import format_log_stream
-from .sina import aligned_stream, resolve_sina
-from .workers import projected_batches
 
 DEFAULT_SINA_THREADS = min(
     16, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
@@ -29,11 +26,12 @@ HELP_INPUT = """Input: UTF-8 FASTA or FASTA.GZ. --aligned means exactly 50000 co
 per record in the SILVA 138.2 alignment space. Raw mode requires -r SILVA ARB
 and an external SINA executable. Raw stdin is not supported; aligned stdin is
 accepted as -i -. FASTQ is not accepted. IDs use the first header token;
-duplicate IDs are retained in record order, without a global in-memory set.
+TSV-only mode retains duplicate IDs. Targets require unique ASV IDs.
 IUPAC DNA/RNA ambiguity symbols are accepted; ambiguity counts as an occupied
 reference site. Aligned gaps: -, ., ~. Empty records, empty headers, invalid
 symbols, internal whitespace and records over 50000 columns are rejected.
-Output: 11-column TSV (same schema as v0.1.1), .gz selects gzip, -o - selects
+With targets, -o is a new directory containing FASTAs, QC, lengths and
+regions.tsv unless --extract-only is used. Without targets, -o is an 11-column TSV (same schema as v0.1.1), .gz selects gzip, -o - selects
 stdout. Coordinates are 1-based inclusive J01859.1 reference coordinates,
 not query boundaries. NA means no mapped coordinate or no passing region.
 Example aligned record: >example followed by a 50000-column sequence.
@@ -56,7 +54,9 @@ HELP_DEFAULT = """Defaults and consequences:
     output. Failure retains existing output. --resume skips only when input,
     database/index, reference, tool, parameters and output hash/schema match.
     Invalid existing output requires --force to restart; no partial restart.
-  strict FASTA: duplicate IDs retained, ambiguity bases counted as occupied.
+  target output: new directory, unique IDs, minimum fragment 50 bp.
+    --target v4 selects the 515F/806R insert, --target core selects 107 bp.
+    --resume and --force apply only to a single TSV output.
   raw mode: validates input once before SINA; hashes files for reproducibility.
     These sequential I/O passes and database hashing add startup cost.
   --aligned: bypasses SINA. This validates projection, not alignment accuracy.
@@ -65,15 +65,28 @@ HELP_DEFAULT = """Defaults and consequences:
 """
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(prog: str = "partition16s") -> argparse.ArgumentParser:
+    legacy = prog != "partition16s"
+    examples = [
+        f"{prog} --aligned -i aligned.fa.gz -o inserts --target v4 --target v6",
+        f"{prog} -i reads.fa.gz -r SILVA.arb -o inserts --target v34",
+    ]
+    if not legacy:
+        examples.insert(0, "partition16s --aligned -i aligned.fa.gz -o regions.tsv")
+        examples.append("partition16s --aligned -i aligned.fa.gz -o inserts --target v4 --extract-only")
     parser = argparse.ArgumentParser(
-        prog="partition16s",
+        prog=prog,
+        allow_abbrev=False,
         formatter_class=RawDescriptionRichHelpFormatter,
-        description="Assign 16S V-regions with explicit reference-coordinate coverage.",
-        epilog="Examples:\n  partition16s -i reads.fasta.gz -r SILVA.arb -o regions.tsv.gz\n"
-        "  partition16s --aligned -i aligned.fasta -o regions.tsv\n"
-        "  partition16s --aligned -i aligned.fasta -o observed.tsv --coverage-mode observed",
+        description=(
+            "Extract 16S inserts (compatibility alias for partition16s --extract-only)."
+            if legacy
+            else "Assign V1–V9 regions and extract primer-defined inserts in one pass."
+        ),
+        epilog="Examples\n  " + "\n  ".join(examples),
     )
+    parser.set_defaults(prog=prog)
+    raw_threads = 1 if legacy else DEFAULT_SINA_THREADS
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     for flag, text in [("--help_input", HELP_INPUT), ("--help_default", HELP_DEFAULT)]:
         parser.add_argument(
@@ -87,14 +100,46 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Read an existing or live partition16s log from stdin and print readable progress.",
     )
-    required = parser.add_argument_group("Required arguments")
-    required.add_argument("-i", "--input", help="FASTA/FASTA.GZ; aligned stdin: -")
-    required.add_argument("-o", "--output", help="TSV/TSV.GZ; stdout: -")
-    optional = parser.add_argument_group("Optional arguments")
-    optional.add_argument("-r", "--silva-db", help="SILVA 138.2 ARB database; required unless --aligned.")
-    optional.add_argument(
-        "--aligned", action="store_true", help="Read existing SILVA alignment (default: false)."
+    required = parser.add_argument_group("Input and output")
+    required.add_argument("-i", "--input", help="FASTA or FASTA.gz. Use - for aligned stdin.")
+    required.add_argument(
+        "-o", "--output", help="New directory with targets. Otherwise TSV, TSV.gz or - for stdout."
     )
+    required.add_argument("-r", "--silva-db", help="SILVA 138.2 opt ARB for raw FASTA.")
+    required.add_argument(
+        "--aligned", action="store_true", help="Use an existing 50,000-column SILVA alignment."
+    )
+    targets = parser.add_argument_group("Primer and core extraction")
+    targets.add_argument(
+        "--list-targets", action="store_true", help="Print primer sequences, lengths and coordinates as TSV."
+    )
+    targets.add_argument(
+        "--target",
+        action="extend",
+        nargs="+",
+        metavar="PAIR",
+        help="One or more targets. v4 = 515F/806R (253 bp), core = 107 bp.",
+    )
+    targets.add_argument(
+        "--primers",
+        nargs=2,
+        action="append",
+        metavar=("FWD", "REV"),
+        help="Custom gene-specific IUPAC primers, both 5' to 3'. Repeat for additional pairs.",
+    )
+    targets.add_argument(
+        "--min-length",
+        type=int,
+        metavar="BP",
+        help=f"Minimum ungapped fragment length for FASTA output (default {DEFAULT_MIN_LENGTH} bp).",
+    )
+    targets.add_argument(
+        "--extract-only",
+        action="store_true",
+        default=legacy,
+        help=argparse.SUPPRESS if legacy else "Omit regions.tsv from a target directory.",
+    )
+    optional = parser.add_argument_group("Region assignment")
     optional.add_argument(
         "--coverage-mode",
         choices=["envelope", "observed"],
@@ -107,12 +152,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.5,
         help="Core fraction in (0,1] (default: %(default)s).",
     )
+    optional = parser.add_argument_group("Execution and logging")
     optional.add_argument(
         "-t",
         "--threads",
         type=int,
         help=f"Maximum projection workers with --aligned (default 1), SINA threads for raw input "
-        f"(default {DEFAULT_SINA_THREADS} here).",
+        f"(default {raw_threads} here).",
     )
     optional.add_argument("--sina", default="sina", help="SINA executable (default: %(default)s).")
     optional.add_argument("--log", help="Append log (default: <output>.log or partition16s.log).")
@@ -136,19 +182,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="Known ASV total for percent and ETA with --aligned or --format-log (default: unknown). Display only.",
     )
     optional.add_argument(
-        "--resume", action="store_true", help="Skip only a fully verified matching output (default: false)."
+        "--expect-records",
+        type=int,
+        metavar="N",
+        help="Require exactly N aligned ASVs before publishing. Also supplies the progress total.",
     )
     optional.add_argument(
-        "--force", action="store_true", help="Atomically replace existing output on success (default: false)."
+        "--resume", action="store_true", help="Skip only a fully verified matching TSV (default: false)."
+    )
+    optional.add_argument(
+        "--force", action="store_true", help="Atomically replace an existing TSV on success (default: false)."
     )
     return parser
+
+
+def legacy_args(argv: list[str], parser: argparse.ArgumentParser) -> list[str]:
+    """Translate the original aligned/raw positional syntax to shared options."""
+    if not argv or argv[0] not in ("raw", "aligned"):
+        return argv
+    if len(argv) > 1 and argv[1] in ("--help", "-h"):
+        return ["--help"]
+    if argv[0] == "aligned" and len(argv) >= 3:
+        return ["--aligned", "-i", argv[1], "-o", argv[2], *argv[3:]]
+    if argv[0] == "raw" and len(argv) >= 4:
+        extra = argv[4:]
+        if extra and not extra[0].startswith("-"):
+            extra = ["-t", *extra]
+        return ["-i", argv[1], "-r", argv[2], "-o", argv[3], *extra]
+    parser.error("Expected aligned INPUT OUTDIR or raw INPUT ARB OUTDIR [THREADS]")
+
+
+def configure_targets(args, parser: argparse.ArgumentParser) -> None:
+    ref = load_reference()
+    try:
+        selected = [resolve_target(ref, name) for name in args.target or []]
+        pairs = args.primers or []
+        for i, pair in enumerate(pairs, 1):
+            name = "custom" if len(pairs) == 1 else f"custom{i}"
+            selected.append(primer_target(ref, name, *pair))
+        if not selected and args.prog in ("extractv4", "extract-v4"):
+            selected.append(resolve_target(ref, "core"))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if len({t.name for t in selected}) != len(selected):
+        parser.error("Duplicate target (possibly via an alias)")
+    if not selected and (args.extract_only or args.min_length is not None):
+        parser.error("Specify --target or --primers. Use --list-targets for presets")
+    if args.min_length is None:
+        args.min_length = DEFAULT_MIN_LENGTH
+    if args.min_length < 1:
+        parser.error("--min-length must be at least 1 bp")
+    if selected:
+        if args.output == "-" or args.resume or args.force:
+            parser.error(
+                "Target extraction requires a new directory. stdout, --resume and --force are TSV-only"
+            )
+        if args.output and (Path(args.output).exists() or Path(args.output).is_symlink()):
+            parser.error(f"Output path already exists: {args.output}")
+    args.targets = selected
 
 
 def validate_paths(args, parser):
     if not args.input or not args.output:
         parser.error("-i/--input and -o/--output are required")
     if args.threads is None:
-        args.threads = 1 if args.aligned else DEFAULT_SINA_THREADS
+        args.threads = 1 if args.aligned or args.prog != "partition16s" else DEFAULT_SINA_THREADS
     if args.threads < 1:
         parser.error("--threads must be >= 1")
     if args.progress_seconds < 1:
@@ -171,10 +269,14 @@ def validate_paths(args, parser):
         index = Path(args.silva_db).with_suffix(".sidx")
         if index.is_file():
             inputs.append(index.resolve())
-    if any(not p.is_file() or p.stat().st_size == 0 for p in inputs):
-        parser.error("Input/database files must exist and be nonempty")
-    log = Path(args.log or (args.output + ".log" if args.output != "-" else "partition16s.log")).resolve()
+    for path in inputs:
+        if not path.is_file() or path.stat().st_size == 0:
+            parser.error(f"Missing or empty input/database file: {path}")
+    default_log = str(Path(args.output)) + ".log" if args.output != "-" else "partition16s.log"
+    log = Path(args.log or default_log).resolve()
     output = Path(args.output).resolve() if args.output != "-" else None
+    if args.targets and output and log.is_relative_to(output):
+        parser.error("The live log must be outside the target directory")
     protected = inputs + [log]
     output_alias = (
         output is not None and output.exists() and any(p.exists() and output.samefile(p) for p in protected)
@@ -186,143 +288,25 @@ def validate_paths(args, parser):
     return inputs, log, output
 
 
-def run_identity(args, reference, inputs: list[Path], progress: RunProgress) -> dict:
-    identity = {
-        "version": __version__,
-        "map": reference.map_sha256,
-        "regions": reference.regions_sha256,
-        "aligned": args.aligned,
-        "coverage_mode": args.coverage_mode,
-        "threshold": args.min_region_coverage,
-        "inputs": {str(p): sha256_file(p, progress) for p in inputs},
-    }
-    if not args.aligned:
-        progress.begin("check_sina", "files")
-        executable, sina_version = resolve_sina(args.sina)
-        identity["threads"] = args.threads
-        identity["sina"] = {
-            "executable": executable,
-            "version": sina_version,
-            "sha256": sha256_file(Path(executable), progress, "hash_sina"),
-        }
-    return identity
-
-
-def validate_raw_input(path: str, progress: RunProgress) -> int:
-    progress.begin("validate_raw", "records", path=Path(path))
-    count = 0
-    with open_text(path) as handle:
-        for seq_id, sequence in iter_fasta(handle):
-            if any(g in sequence for g in "-.~"):
-                raise ValueError(f"Raw input contains alignment gaps: {seq_id}")
-            count += 1
-            if count % 1024 == 0:
-                progress.update(count)
-    if not count:
-        raise ValueError("Input FASTA contains no records")
-    progress.update(count)
-    return count
-
-
-def run(args, parser, console: Console) -> int:
-    started = time.perf_counter()
-    started_at = timestamp()
-    inputs, log, output = validate_paths(args, parser)
-    workers = args.threads if args.aligned else 1
-    sina_threads = 0 if args.aligned else args.threads
-    progress = RunProgress(log, console, args.progress_seconds, args.log_format)
-    progress.event(
-        "TASK_START",
-        start=started_at,
-        version=__version__,
-        input=args.input,
-        output=args.output,
-        log=str(log.relative_to(Path.cwd()) if log.is_relative_to(Path.cwd()) else log),
-        aligned=args.aligned,
-        coverage_mode=args.coverage_mode,
-        threshold=args.min_region_coverage,
-        projection_workers=workers,
-        sina_threads=sina_threads,
-        progress_seconds=args.progress_seconds,
-    )
-    records = unmapped = 0
-    try:
-        with progress:
-            reference = load_reference()
-            if output and output.exists() and not (args.resume or args.force):
-                raise FileExistsError(f"Output exists: {output}; use --resume or --force")
-            identity = run_identity(args, reference, inputs, progress)
-            if args.resume and output and validated_resume(output, log, identity, progress):
-                progress.finish_stage()
-                progress.event("TASK_SKIP", end=timestamp(), output=str(output))
-                return 0
-            if output and output.exists() and not args.force:
-                raise FileExistsError(f"Output failed resume verification: {output}; use --force to restart")
-
-            expected = None if args.aligned else validate_raw_input(args.input, progress)
-            stream = (
-                open_text(args.input)
-                if args.aligned
-                else aligned_stream(
-                    args.input, args.silva_db, identity["sina"]["executable"], sina_threads, log
-                )
-            )
-            projector = Projector(reference)
-            with atomic_output(args.output, args.force) as writer:
-                writer.write("\t".join(FIELDS) + "\n")
-                progress.begin("project", "records", total=args.total_records if args.aligned else expected)
-                with stream as handle:
-                    for text, count, missing in projected_batches(
-                        iter_fasta(handle, defer_alphabet_check=True),
-                        projector,
-                        args.min_region_coverage,
-                        args.coverage_mode,
-                        workers,
-                    ):
-                        writer.write(text)
-                        records += count
-                        unmapped += missing
-                        progress.update(records)
-                if not records:
-                    raise ValueError("Aligned FASTA contains no records")
-                if expected is not None and records != expected:
-                    raise ValueError(f"SINA emitted {records} records for {expected} input records")
-                # Detect modified inputs/reference during processing before promotion.
-                if identity["inputs"] != {str(p): sha256_file(p, progress, "recheck_input") for p in inputs}:
-                    raise ValueError("An input/database changed during processing; result not published")
-            output_hash = sha256_file(output, progress, "hash_output") if output else None
-        elapsed = time.perf_counter() - started
-        progress.event(
-            "TASK_DONE",
-            identity=identity,
-            records=records,
-            unmapped=unmapped,
-            start=started_at,
-            end=timestamp(),
-            elapsed_s=elapsed,
-            records_per_s=records / elapsed,
-            output_sha256=output_hash,
-            projection_workers=workers,
-            sina_threads=sina_threads,
-        )
-        return 0
-    except BaseException as exc:
-        progress.event(
-            "TASK_FAIL",
-            display=False,
-            error=str(exc),
-            error_type=type(exc).__name__,
-            records=records,
-            end=timestamp(),
-        )
-        raise
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def main(argv: list[str] | None = None, *, prog: str = "partition16s") -> int:
+    parser = build_parser(prog)
+    values = list(sys.argv[1:] if argv is None else argv)
+    if prog != "partition16s":
+        values = legacy_args(values, parser)
+    args = parser.parse_args(values)
     console = Console(stderr=True, highlight=False)
     try:
+        if args.list_targets:
+            if values != ["--list-targets"]:
+                parser.error("Use --list-targets on its own")
+            print(target_table(load_reference()))
+            parser.exit()
+        if args.expect_records is not None:
+            if not args.aligned or args.expect_records < 1 or args.total_records is not None:
+                parser.error("--expect-records requires --aligned, a positive N and no --total-records")
+            if args.output == "-":
+                parser.error("--expect-records requires a file or directory output")
+            args.total_records = args.expect_records
         if args.total_records is not None:
             if args.total_records < 1:
                 parser.error("--total-records must be >= 1")
@@ -348,7 +332,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
-        return run(args, parser, console)
+        configure_targets(args, parser)
+        inputs, log, output = validate_paths(args, parser)
+        return run(args, inputs, log, output, console)
     except KeyboardInterrupt:
         console.print("[red]Interrupted[/red]")
         return 130

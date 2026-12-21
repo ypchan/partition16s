@@ -40,6 +40,26 @@ class Projection:
         return self.positions[-1] if self.positions else None
 
 
+@dataclass(frozen=True)
+class BatchProjection:
+    """One projection per batch, shared by region calls and every insert."""
+
+    aligned: list[int]
+    mapped: np.ndarray
+    counts: np.ndarray
+    starts: np.ndarray
+    ends: np.ndarray
+
+    def target_sites(self, region: Region) -> list[int]:
+        return np.count_nonzero(self.mapped[:, region.start - 1 : region.end], axis=1).tolist()
+
+    def endpoints(self) -> list[tuple[int | None, int | None]]:
+        return [
+            (start, end) if count else (None, None)
+            for count, start, end in zip(self.counts.tolist(), self.starts.tolist(), self.ends.tolist())
+        ]
+
+
 class Projector:
     """Gather homologous columns with a reusable NumPy index."""
 
@@ -158,16 +178,18 @@ class Projector:
         )
         return ["NA" if v is None else str(v) for v in values]
 
-    def _map_batch(
-        self, records: list[tuple[str, str]]
-    ) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def map_batch(self, records: list[tuple[str, str]]) -> BatchProjection:
         """Validate complete alignments and gather their occupied reference columns."""
         width = self.reference.alignment_length
         aligned_counts = []
-        sequences = []
-        for seq_id, sequence in records:
+        # Gather directly into a compact array instead of copying all 50,000 columns twice.
+        bases = np.empty((len(records), len(self._columns)), dtype=np.uint8)
+        for row, (seq_id, sequence) in enumerate(records):
             if len(sequence) != width:
-                raise ValueError(f"Alignment length {len(sequence)} != {width} for {seq_id}")
+                raise ValueError(
+                    f"Alignment length {len(sequence)} != {width} for {seq_id}. "
+                    "Use the original unfiltered SILVA 138.2 opt alignment or -r for raw FASTA."
+                )
             try:
                 raw = sequence.encode("ascii")
             except UnicodeEncodeError:
@@ -176,44 +198,40 @@ class Projector:
             ungapped = raw.translate(None, b"-.~")
             if ungapped.translate(None, IUPAC_BASES):
                 raise ValueError(f"Invalid nucleotide or whitespace in {seq_id}")
-            sequences.append(raw)
+            bases[row] = np.frombuffer(raw, dtype=np.uint8)[self._columns]
             aligned_counts.append(len(ungapped))
-        # Each worker owns its batch arrays. Only the immutable column index is shared.
-        bases = np.frombuffer(b"".join(sequences), dtype=np.uint8).reshape(len(records), width)
-        mapped = np.ascontiguousarray(self._occupied(bases[:, self._columns]))
+        mapped = self._occupied(bases)
         counts = np.count_nonzero(mapped, axis=1)
         starts = mapped.argmax(axis=1) + 1
         ends = len(self._columns) - mapped[:, ::-1].argmax(axis=1)
-        return aligned_counts, mapped, counts, starts, ends
+        return BatchProjection(aligned_counts, mapped, counts, starts, ends)
 
     def batch_region_mapping(
         self, records: list[tuple[str, str]], region: Region
     ) -> Iterator[tuple[int | None, int | None, int]]:
         """Yield whole-ASV endpoints and the number of occupied sites in one core."""
-        for mappings in self.batch_region_mappings(records, [region]):
-            yield from mappings
-
-    def batch_region_mappings(
-        self, records: list[tuple[str, str]], regions: list[Region]
-    ) -> Iterator[list[tuple[int | None, int | None, int]]]:
-        """Validate and project once, then count homologous sites for each target."""
-        if not records:
-            return
-        _, mapped, counts, starts, ends = self._map_batch(records)
-        endpoints = [
-            (start, end) if count else (None, None)
-            for count, start, end in zip(counts.tolist(), starts.tolist(), ends.tolist())
-        ]
-        for region in regions:
-            sites = np.count_nonzero(mapped[:, region.start - 1 : region.end], axis=1)
-            yield [(start, end, n) for (start, end), n in zip(endpoints, sites.tolist())]
+        if records:
+            batch = self.map_batch(records)
+            for (start, end), n in zip(batch.endpoints(), batch.target_sites(region)):
+                yield start, end, n
 
     def batch_rows(self, records: list[tuple[str, str]], threshold: float, mode: str) -> tuple[str, int, int]:
         """Validate and project a batch. Input may contain lowercase bases."""
         self._validate_assignment(threshold, mode)
         if not records:
             return "", 0, 0
-        aligned_counts, mapped, counts, starts, ends = self._map_batch(records)
+        return self.region_rows(records, self.map_batch(records), threshold, mode)
+
+    def region_rows(
+        self,
+        records: list[tuple[str, str]],
+        batch: BatchProjection,
+        threshold: float,
+        mode: str,
+    ) -> tuple[str, int, int]:
+        """Format calls using an existing projection, without rereading sequences."""
+        aligned_counts, mapped, counts = batch.aligned, batch.mapped, batch.counts
+        starts, ends = batch.starts, batch.ends
         if mode == "observed":
             overlaps = np.column_stack(
                 [np.count_nonzero(mapped[:, r.start - 1 : r.end], axis=1) for r in self.reference.regions]
